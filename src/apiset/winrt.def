@@ -1,0 +1,6 @@
+EXPORTS
+RoInitialize
+RoUninitialize
+RoGetActivationFactory
+RoActivateInstance
+RoGetApartmentIdentifier

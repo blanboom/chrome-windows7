@@ -1,0 +1,85 @@
+"""patch import/delay-import module names in chrome binaries: kernel32.dll -> w7k32.dll etc.
+Only touches the name strings referenced by import descriptors, never code/data strings."""
+import pefile, sys, os, shutil
+
+PROXY = {
+    b'kernel32.dll': b'w7k32.dll',
+    b'ws2_32.dll': b'w7w32.dll',
+    b'advapi32.dll': b'w7a32.dll',
+    b'user32.dll': b'w7u32.dll',
+    b'userenv.dll': b'w7uen.dll',
+    b'netapi32.dll': b'w7n32.dll',
+    b'ole32.dll': b'w7o.dll',
+    b'winhttp.dll': b'w7wh.dll',
+    b'mfplat.dll': b'w7mf.dll',
+    b'tbs.dll': b'w7t.dll',
+    b'uiautomationcore.dll': b'w7uia.dll',
+    b'bcryptprimitives.dll': b'w7bp.dll',
+    b'ncrypt.dll': b'w7nc.dll',
+}
+
+def patch(path):
+    data = bytearray(open(path, 'rb').read())
+    pe = pefile.PE(path, fast_load=True)
+    pe.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
+        pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+    offsets = []
+    for entries in (getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []), getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', [])):
+        for entry in entries:
+            dll = entry.dll.lower()
+            if dll in PROXY:
+                offsets.append((entry.dll_offset if hasattr(entry, 'dll_offset') else None, dll))
+    # pefile entries don't expose dll_offset directly; compute manually below
+    if not offsets or offsets[0][0] is None:
+        offsets = []
+        # walk import descriptors manually using pe structure
+        for diridx, isdelay in ((1, False), (13, True)):
+            dd = pe.OPTIONAL_HEADER.DATA_DIRECTORY[diridx]
+            if not dd.VirtualAddress:
+                continue
+            desc_size = 32 if isdelay else 20
+            name_off = 4 if isdelay else 12
+            for i in range(0x1000):
+                desc_rva = dd.VirtualAddress + i * desc_size
+                try:
+                    desc = pe.get_data(desc_rva, desc_size)
+                except Exception:
+                    break
+                name_rva = int.from_bytes(desc[name_off:name_off+4], 'little')
+                if name_rva == 0:
+                    break
+                try:
+                    name = pe.get_string_at_rva(name_rva) if hasattr(pe, 'get_string_at_rva') else None
+                except Exception:
+                    name = None
+                if name is None:
+                    # manual read
+                    off = pe.get_offset_from_rva(name_rva)
+                    end = bytes(data).index(b'\x00', off)
+                    name = bytes(data[off:end])
+                nl = name.lower()
+                if nl in PROXY:
+                    offsets.append((pe.get_offset_from_rva(name_rva), nl, len(name)))
+    pe.close()
+    if not offsets:
+        print(os.path.basename(path), ': nothing to patch')
+        return 0
+    total = 0
+    for off, orig, namelen in offsets:
+        rep = PROXY[orig]
+        assert len(rep) <= namelen
+        cur = bytes(data[off:off + namelen])
+        assert cur.lower() == orig, (cur, orig)
+        newval = rep + b'\x00' * (namelen - len(rep))
+        data[off:off + namelen] = newval
+        total += 1
+    open(path, 'wb').write(bytes(data))
+    print(os.path.basename(path), ': patched', total, 'module name refs')
+    return total
+
+if __name__ == '__main__':
+    n = 0
+    for p in sys.argv[1:]:
+        n += patch(p)
+    print('total patched:', n)

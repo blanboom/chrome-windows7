@@ -1,0 +1,4 @@
+LIBRARY w7t
+EXPORTS
+    Tbsi_GetDeviceInfo=cw7_Tbsi_GetDeviceInfo
+    Tbsip_Submit_Command=tbs.Tbsip_Submit_Command

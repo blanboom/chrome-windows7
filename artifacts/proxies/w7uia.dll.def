@@ -1,0 +1,11 @@
+LIBRARY w7uia
+EXPORTS
+    UiaDisconnectAllProviders=cw7_UiaDisconnectAllProviders
+    UiaDisconnectProvider=cw7_UiaDisconnectProvider
+    UiaGetReservedMixedAttributeValue=uiautomationcore.UiaGetReservedMixedAttributeValue
+    UiaGetReservedNotSupportedValue=uiautomationcore.UiaGetReservedNotSupportedValue
+    UiaHostProviderFromHwnd=uiautomationcore.UiaHostProviderFromHwnd
+    UiaRaiseAutomationEvent=uiautomationcore.UiaRaiseAutomationEvent
+    UiaRaiseAutomationPropertyChangedEvent=uiautomationcore.UiaRaiseAutomationPropertyChangedEvent
+    UiaRaiseStructureChangedEvent=uiautomationcore.UiaRaiseStructureChangedEvent
+    UiaReturnRawElementProvider=uiautomationcore.UiaReturnRawElementProvider

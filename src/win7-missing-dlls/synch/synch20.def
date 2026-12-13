@@ -1,0 +1,5 @@
+LIBRARY "api-ms-win-core-synch-l1-2-0.dll"
+EXPORTS
+WaitOnAddress=WaitOnAddress_Impl @1
+WakeByAddressAll=WakeByAddressAll_Impl @2
+WakeByAddressSingle=WakeByAddressSingle_Impl @3

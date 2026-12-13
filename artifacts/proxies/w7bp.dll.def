@@ -1,0 +1,3 @@
+LIBRARY w7bp
+EXPORTS
+    ProcessPrng=cw7_ProcessPrng

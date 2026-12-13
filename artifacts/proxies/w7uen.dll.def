@@ -1,0 +1,10 @@
+LIBRARY w7uen
+EXPORTS
+    CreateEnvironmentBlock=userenv.CreateEnvironmentBlock
+    DeriveAppContainerSidFromAppContainerName=cw7_DeriveAppContainerSidFromAppContainerName
+    DestroyEnvironmentBlock=userenv.DestroyEnvironmentBlock
+    EnterCriticalPolicySection=userenv.EnterCriticalPolicySection
+    GetProfileType=userenv.GetProfileType
+    LeaveCriticalPolicySection=userenv.LeaveCriticalPolicySection
+    RegisterGPNotification=userenv.RegisterGPNotification
+    UnregisterGPNotification=userenv.UnregisterGPNotification
