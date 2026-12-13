@@ -645,9 +645,10 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     if (has_switch(cmd, L"type"))
         return TRUE;
 
-    // A first run must never migrate the user's existing Chrome 109 profile.
+    // Isolate desktop data from Chrome 109. Headless creates its own
+    // temporary profile unless the caller explicitly chooses one.
     WCHAR profile[MAX_PATH + 32] = L"";
-    if (!has_switch(cmd, L"user-data-dir")) {
+    if (!has_switch(cmd, L"user-data-dir") && !has_switch(cmd, L"headless")) {
         DWORD count = ExpandEnvironmentStringsW(
             L" --user-data-dir=\"%LOCALAPPDATA%\\Google\\ChromeWin7\\User Data\"",
             profile, ARRAYSIZE(profile));
