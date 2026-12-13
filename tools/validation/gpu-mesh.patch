@@ -1,0 +1,159 @@
+--- a/crates/icd/src/dispatch/device.rs
++++ b/crates/icd/src/dispatch/device.rs
+@@ -181,4 +181,8 @@
+     match q.client.send_request(req) {
+         Ok(Response::Success) => {
++            if let Err(e) = q.client.sync_remote_memory_to_shadow() {
++                tracing::error!("Readback after remote queue completion failed: {}", e);
++                return ash::vk::Result::ERROR_DEVICE_LOST;
++            }
+             if !timeline_signals.is_empty() {
+                 // Signal timeline semaphores after QueueSubmit confirms the server
+--- a/crates/icd/src/dispatch/image.rs
++++ b/crates/icd/src/dispatch/image.rs
+@@ -31,5 +31,20 @@
+     );
+
++    let mut view_formats = Vec::new();
++    let mut next = info.p_next.cast::<ash::vk::BaseInStructure>();
++    while !next.is_null() {
++        if (*next).s_type == ash::vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
++            let list = &*next.cast::<ash::vk::ImageFormatListCreateInfo>();
++            if list.view_format_count > 0 {
++                view_formats = std::slice::from_raw_parts(list.p_view_formats, list.view_format_count as usize)
++                    .iter().map(|v| v.as_raw()).collect();
++            }
++            break;
++        }
++        next = (*next).p_next;
++    }
+     let params = vkremote_wire::types::CreateImageParams {
++        flags: info.flags.as_raw(),
++        view_formats,
+         image_type: (info.image_type.as_raw() as u32).into(),
+         format: (info.format.as_raw() as u32).into(),
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -1127,4 +1127,5 @@
+ ) -> ash::vk::Result {
+     const DEVICE_EXTS: &[(&[u8], u32)] = &[
++        (b"VK_KHR_image_format_list\0", 1),
+         (b"VK_KHR_swapchain\0", 70),
+         (b"VK_KHR_timeline_semaphore\0", 2),
+--- a/crates/icd/src/dispatch/pipeline.rs
++++ b/crates/icd/src/dispatch/pipeline.rs
+@@ -419,8 +419,12 @@
+ }
+
+-#[no_mangle]
+-pub unsafe extern "system" fn vkCreateRenderPass(
+-    device: ash::vk::Device,
+-    p_create_info: *const ash::vk::RenderPassCreateInfo,
++// Both Vulkan entry points use the same attachment/subpass fields but the
++// arrays have different strides. Read them through their original types.
++macro_rules! create_render_pass {
++    ($name:ident, $info:ident) => {
++#[no_mangle]
++pub unsafe extern "system" fn $name(
++    device: ash::vk::Device,
++    p_create_info: *const ash::vk::$info,
+     _p_allocator: *const ash::vk::AllocationCallbacks,
+     p_render_pass: *mut ash::vk::RenderPass,
+@@ -511,25 +515,16 @@
+         params,
+     };
+-    let _ = dev.client.send_request(req);
++    match dev.client.send_request(req) {
++        Ok(Response::Error { .. }) | Err(_) => return ash::vk::Result::ERROR_INITIALIZATION_FAILED,
++        _ => {}
++    }
+
+     *p_render_pass = ash::vk::RenderPass::from_raw(render_pass_id);
+     ash::vk::Result::SUCCESS
+ }
+-
+-#[no_mangle]
+-pub unsafe extern "system" fn vkCreateRenderPass2(
+-    device: ash::vk::Device,
+-    _p_create_info: *const ash::vk::RenderPassCreateInfo2,
+-    _p_allocator: *const ash::vk::AllocationCallbacks,
+-    p_render_pass: *mut ash::vk::RenderPass,
+-) -> ash::vk::Result {
+-    if device.is_null() || p_render_pass.is_null() {
+-        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+-    }
+-    let dev = DeviceDispatchable::from_vk(device);
+-    let render_pass_id = dev.client.next_id();
+-    *p_render_pass = ash::vk::RenderPass::from_raw(render_pass_id);
+-    ash::vk::Result::SUCCESS
+-}
++    };
++}
++create_render_pass!(vkCreateRenderPass, RenderPassCreateInfo);
++create_render_pass!(vkCreateRenderPass2, RenderPassCreateInfo2);
+
+ #[no_mangle]
+--- a/crates/server/src/session.rs
++++ b/crates/server/src/session.rs
+@@ -1790,5 +1790,8 @@
+                 let dev = self.device()?;
+                 let fmt_u32: u32 = params.format.into();
+-                let create_info = vk::ImageCreateInfo::default()
++                let formats: Vec<_> = params.view_formats.iter().copied().map(vk::Format::from_raw).collect();
++                let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
++                let mut create_info = vk::ImageCreateInfo::default()
++                    .flags(vk::ImageCreateFlags::from_raw(params.flags))
+                     .image_type(vk::ImageType::from_raw(params.image_type as i32))
+                     .format(vk::Format::from_raw(fmt_u32 as i32))
+@@ -1809,4 +1812,7 @@
+                     image_id, create_info.format, create_info.extent.width, create_info.extent.height, create_info.extent.depth, params.usage.0
+                 );
++                if !formats.is_empty() {
++                    create_info = create_info.push_next(&mut list);
++                }
+                 let vk_image = unsafe { dev.create_image(&create_info, None)? };
+                 self.images.insert(
+--- a/crates/server/tests/graphics_replay.rs
++++ b/crates/server/tests/graphics_replay.rs
+@@ -75,4 +75,6 @@
+             image_id: 30,
+             params: CreateImageParams {
++                flags: 0,
++                view_formats: Vec::new(),
+                 image_type: 1.into(),
+                 format: Format::R8G8B8A8Unorm,
+--- a/crates/server/tests/test_remote_swapchain.rs
++++ b/crates/server/tests/test_remote_swapchain.rs
+@@ -92,4 +92,6 @@
+     println!("Sending CreateImage D32_SFLOAT 1920x1080 (1)...");
+     let img_params = CreateImageParams {
++        flags: 0,
++        view_formats: Vec::new(),
+         image_type: 1.into(), // 2D
+         format: 126.into(),   // D32_SFLOAT
+--- a/crates/wire/src/types.rs
++++ b/crates/wire/src/types.rs
+@@ -818,4 +818,6 @@
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct CreateImageParams {
++    pub flags: u32,
++    pub view_formats: Vec<i32>,
+     pub image_type: ImageType,
+     pub format: Format,
+--- a/crates/wire/tests/unit_tests.rs
++++ b/crates/wire/tests/unit_tests.rs
+@@ -365,4 +365,6 @@
+                 image_id: 20,
+                 params: CreateImageParams {
++                    flags: 0,
++                    view_formats: Vec::new(),
+                     image_type: ImageType::Type2D,
+                     format: Format::B8G8R8A8Unorm,
+--- a/crates/icd/src/dispatch/wsi.rs
++++ b/crates/icd/src/dispatch/wsi.rs
+@@ -427,4 +427,5 @@
+         ash::vk::CompositeAlphaFlagsKHR::OPAQUE | ash::vk::CompositeAlphaFlagsKHR::INHERIT;
+     caps.supported_usage_flags = ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
++        | ash::vk::ImageUsageFlags::SAMPLED
+         | ash::vk::ImageUsageFlags::TRANSFER_SRC
+         | ash::vk::ImageUsageFlags::TRANSFER_DST;

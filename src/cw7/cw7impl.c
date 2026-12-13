@@ -94,8 +94,40 @@ BOOL WINAPI cw7_PrefetchVirtualMemory(HANDLE h, ULONG n, PVOID entries, ULONG fl
 }
 
 BOOL WINAPI cw7_SetDefaultDllDirectories(DWORD flags) {
-    (void)flags;
+    typedef BOOL (WINAPI *SetDirs)(DWORD);
+    SetDirs set_dirs = (SetDirs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                                              "SetDefaultDllDirectories");
+    if (set_dirs)
+        return set_dirs(flags);
     return TRUE;
+}
+
+/* Before KB2533623, Win7 rejects the search flags used by Skia and
+   Media Foundation. Resolve these OS components by absolute path only. */
+HMODULE WINAPI cw7_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
+    HMODULE module = LoadLibraryExW(name, file, flags);
+    if (module || GetLastError() != ERROR_INVALID_PARAMETER || !name || file ||
+        (flags != LOAD_LIBRARY_SEARCH_SYSTEM32 && flags != LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) ||
+        !cw7_on_win7())
+        return module;
+
+    WCHAR path[MAX_PATH];
+    UINT length = GetSystemDirectoryW(path, MAX_PATH);
+    if (!length || length + 2 >= MAX_PATH) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return NULL;
+    }
+    path[length] = L'\\';
+    const WCHAR *components[] = {L"dwrite.dll", L"mf.dll", L"mfplat.dll", L"mfreadwrite.dll"};
+    for (unsigned i = 0; i < ARRAYSIZE(components); ++i) {
+        if (length + 2 + lstrlenW(components[i]) > MAX_PATH)
+            continue;
+        lstrcpyW(path + length + 1, components[i]);
+        if (!lstrcmpiW(name, components[i]) || !lstrcmpiW(name, path))
+            return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
 }
 
 BOOL WINAPI cw7_SetProcessInformation(HANDLE h, int cls, LPVOID info, DWORD size) {
@@ -297,6 +329,43 @@ BOOL WINAPI cw7_GetPointerDevices(UINT32 *count, PVOID devs) {
 BOOL WINAPI cw7_GetPointerPenInfo(UINT32 id, PVOID info) { (void)id; (void)info; return FALSE; }
 BOOL WINAPI cw7_GetPointerType(UINT32 id, PVOID type) { (void)id; (void)type; return FALSE; }
 BOOL WINAPI cw7_IsWindowArranged(HWND hwnd) { (void)hwnd; return FALSE; }
+
+#ifdef CW7_USER32
+#include <commctrl.h>
+
+/* Chrome computes its own caption and inset before DefWindowProc. Adjust the
+   final client rectangle, preserving the caption and maximized work area. */
+static LRESULT CALLBACK cw7_frame(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                  UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(window, cw7_frame, id);
+    if (message != WM_NCCALCSIZE || IsZoomed(window) || IsIconic(window))
+        return DefSubclassProc(window, message, wp, lp);
+
+    RECT *client = (RECT *)lp;
+    RECT outer = *client;
+    DefSubclassProc(window, message, wp, lp);
+    client->left = outer.left;
+    client->right = outer.right;
+    client->bottom = outer.bottom;
+    return 0;
+}
+
+HWND WINAPI cw7_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style,
+                               int x, int y, int width, int height, HWND parent,
+                               HMENU menu, HINSTANCE instance, LPVOID param) {
+    HWND window = CreateWindowExW(ex, cls, title, style, x, y, width, height,
+                                  parent, menu, instance, param);
+    WCHAR name[64];
+    if (window && cw7_on_win7() && !(style & WS_CHILD) && (style & WS_THICKFRAME) &&
+        GetClassNameW(window, name, 64) && !lstrcmpW(name, L"Chrome_WidgetWin_1") &&
+        SetWindowSubclass(window, cw7_frame, 1, 0)) {
+        SetWindowPos(window, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    return window;
+}
+#endif
 BOOL WINAPI cw7_RegisterPointerDeviceNotifications(HWND hwnd, BOOL range) { (void)hwnd; (void)range; return FALSE; }
 HANDLE WINAPI cw7_RegisterSuspendResumeNotification(HANDLE h, DWORD flags) { (void)h; (void)flags; return NULL; }
 BOOL WINAPI cw7_UnregisterSuspendResumeNotification(HANDLE h) { (void)h; return FALSE; }
@@ -490,29 +559,11 @@ BOOL WINAPI cw7_CloseHandle(HANDLE h){
         if(!nqo)nqo=(NQO_T)(ULONG_PTR)-1;
     }
     if(nqo!=(NQO_T)(ULONG_PTR)-1){
-        char buf[64];
-        if(nqo(h,0,buf,sizeof(buf),0)!=0)return TRUE; /* invalid: swallow */
+        /* Win7 requires the exact PUBLIC_OBJECT_BASIC_INFORMATION size. */
+        ULONG info[14];
+        if(nqo(h,0,info,sizeof(info),0)==(LONG)0xC0000008)return TRUE;
     }
     return CloseHandle(h);
-}
-/* win7 ignores security descriptors on UNNAMED sections; chromium depends on
-   them being applied (win10 behavior) and its cross-process handle/shared-memory
-   validation fails otherwise. Force win7 to honor the SD by giving the section
-   a random name, same approach as VxKex. */
-static volatile long cw7secn=0;
-static void cw7rand(unsigned char*out,int n){
-    static int st=0;
-    typedef BOOLEAN (WINAPI *RTLGEN)(PVOID,ULONG);
-    static RTLGEN gen;
-    if(!st){
-        HMODULE a=GetModuleHandleW(L"advapi32.dll");
-        if(a)gen=(RTLGEN)GetProcAddress(a,"SystemFunction036");
-        st=gen?1:-1;
-    }
-    if(st==1&&gen(out,n))return;
-    DWORD t=GetTickCount();
-    DWORD p=GetCurrentProcessId();
-    for(int i=0;i<n;i++){t=t*1103515245u+12345u+p;out[i]=(unsigned char)(t>>16);}
 }
 static char cw7lp[64];
 static void cw7logpath(char*out){
@@ -526,68 +577,6 @@ static void cw7logpath(char*out){
     out[n++]='.';out[n++]='l';out[n++]='o';out[n++]='g';out[n]=0;
 }
 static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c,ULONG_PTR d);
-static void cw7log2(const char*tag,ULONG_PTR a,ULONG_PTR b){
-    HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
-    SetFilePointer(hf,0,0,2);
-    char buf[128];int n=0;
-    const char*hh="0123456789abcdef";
-    for(const char*p=tag;*p&&n<30;p++)buf[n++]=*p;
-    buf[n++]=' ';
-    ULONG_PTR v[2]={a,b};
-    for(int k=0;k<2;k++){for(int i=60;i>=0;i-=4)buf[n++]=hh[(int)((v[k]>>i)&15)];buf[n++]=' ';}
-    buf[n++]=13;buf[n++]=10;
-    DWORD w;WriteFile(hf,buf,n,&w,0);
-    CloseHandle(hf);
-}
-static void cw7logsd(void* sd){
-    if(!sd)return;
-    HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
-    SetFilePointer(hf,0,0,2);
-    unsigned char*b=(unsigned char*)sd;
-    /* self-relative SD: length unknown, dump 128 bytes hex */
-    char buf[700];int n=0;
-    const char*t="sdraw ";for(const char*p=t;*p;p++)buf[n++]=*p;
-    const char*hh="0123456789abcdef";
-    for(int i=0;i<288;i++){buf[n++]=hh[b[i]>>4];buf[n++]=hh[b[i]&15];}
-    buf[n++]=13;buf[n++]=10;
-    DWORD w;WriteFile(hf,buf,n,&w,0);
-    CloseHandle(hf);
-}
-typedef BOOL (WINAPI *GSDDACL_T)(void*,BOOL*,void**,BOOL*);
-typedef BOOL (WINAPI *CSTRSD_T)(const char*,DWORD,void**,void*);
-typedef VOID (WINAPI *FREEP_T)(void*);
-static void* cw7_everyone_sd(void){
-    static void* cached;
-    if(cached)return cached;
-    HMODULE adv=GetModuleHandleW(L"advapi32.dll");
-    if(!adv)return 0;
-    CSTRSD_T cvt=(CSTRSD_T)GetProcAddress(adv,"ConvertStringSecurityDescriptorToSecurityDescriptorA");
-    if(!cvt)return 0;
-    void* sd=0;
-    if(cvt("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)",1,&sd,0)&&sd){
-        cached=sd;
-        return sd;
-    }
-    return 0;
-}
-static int cw7_is_empty_dacl_sd(void* sd){
-    HMODULE adv=GetModuleHandleW(L"advapi32.dll");
-    if(!adv)return 0;
-    GSDDACL_T gd=(GSDDACL_T)GetProcAddress(adv,"GetSecurityDescriptorDacl");
-    if(!gd)return 0;
-    BOOL present=FALSE,deflt=FALSE;
-    void* dacl=0;
-    if(!gd(sd,&present,&dacl,&deflt))return 0;
-    if(!present||!dacl)return 0;
-    /* ACL: revision(1) sbz(1) size(2) acecount(2) � acecount 0 means empty */
-    unsigned char*b=(unsigned char*)dacl;
-    unsigned short acecount;memcpy(&acecount,b+4,2);
-    return acecount==0;
-}
-static int sd_replace_count;
-
 /* real-OS detection: on win8+ every override must be a pure passthrough;
    the win7 workarounds actively break win10-native semantics chrome expects. */
 static int cw7_on_win7(void){
@@ -608,132 +597,158 @@ static int cw7_on_win7(void){
     return v;
 }
 
-HANDLE WINAPI cw7_CreateFileMappingW(HANDLE hFile,LPSECURITY_ATTRIBUTES sa,DWORD protect,DWORD hi,DWORD lo,LPCWSTR name){
-    WCHAR gen[80];
-    cw7log2("cfm",(ULONG_PTR)sa,(ULONG_PTR)(sa?sa->lpSecurityDescriptor:0));
-    if(!cw7_on_win7()){
-        HANDLE r0=CreateFileMappingW(hFile,sa,protect,hi,lo,name);
-        return r0;
-    }
-    SECURITY_ATTRIBUTES sa2;
-    if(sa&&sa->lpSecurityDescriptor&&cw7_is_empty_dacl_sd(sa->lpSecurityDescriptor)){
-        /* win7 evaluates the empty DACL even for the creator/duplication,
-           breaking chromium's reduced-permission handle flow. Replace the
-           empty DACL with a real one; random unguessable names preserve the
-           anonymity property chromium actually relies on. */
-        void* esd=cw7_everyone_sd();
-        if(esd){
-            sa2=*sa;
-            sa2.lpSecurityDescriptor=esd;
-            sa=&sa2;
-            sd_replace_count++;
-            if(sd_replace_count<8)cw7log2("cfm-sdrepl",protect,hi);
+/* Chrome 159's User-Agent Client Hints code assumes Kernel32Version is
+   at least Windows 10. A standard UA override selects its low-entropy path. */
+static const WCHAR user_agent[] =
+    L" --user-agent=\"Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 "
+    L"(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36\"";
+static const WCHAR features[] =
+    L" --enable-features=OptimizationHints,OnDeviceAiDefaultEnabled,Glic,NetworkServiceInProcess2";
+static const WCHAR software_output[] = L" --disable-gpu-compositing";
+
+/* Recognize whole switches before the URL/file association separator.
+   Avoid loading shell32 while chrome_elf is initializing. */
+static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
+    while (*args) {
+        while (*args == L' ' || *args == L'\t')
+            ++args;
+        const WCHAR *start = args;
+        BOOL quoted = FALSE;
+        while (*args && (quoted || (*args != L' ' && *args != L'\t'))) {
+            if (*args == L'"')
+                quoted = !quoted;
+            ++args;
         }
+        if (*start == L'"')
+            ++start;
+        if (start[0] != L'-' || start[1] != L'-')
+            continue;
+        start += 2;
+        if (start == args || *start == L'"')
+            break;
+        const WCHAR *key = name;
+        while (*key && *start == *key) {
+            ++start;
+            ++key;
+        }
+        if (*key)
+            continue;
+        if (start == args || *start == L'=' || *start == L'"')
+            return TRUE;
     }
-    if(!name&&sa&&sa->lpSecurityDescriptor){
-        cw7log2("cfm-named",protect,hi);
-        unsigned char r[16];
-        cw7rand(r,sizeof(r));
-        int n=0;
-        const wchar_t*pre=L"cw7sec";
-        for(int i=0;pre[i];i++)gen[n++]=pre[i];
-        for(int i=0;i<16;i++){gen[n++]=L"0123456789abcdef"[r[i]>>4];gen[n++]=L"0123456789abcdef"[r[i]&15];}
-        gen[n]=0;
-        name=gen;
+    return FALSE;
+}
+
+static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result) {
+    WCHAR *cmd = GetCommandLineW();
+    *result = cmd;
+    if (has_switch(cmd, L"type"))
+        return TRUE;
+
+    // Isolate desktop data from Chrome 109. Headless creates its own
+    // temporary profile unless the caller explicitly chooses one.
+    WCHAR profile[MAX_PATH + 32] = L"";
+    if (!has_switch(cmd, L"user-data-dir") && !has_switch(cmd, L"headless")) {
+        DWORD count = ExpandEnvironmentStringsW(
+            L" --user-data-dir=\"%LOCALAPPDATA%\\Google\\ChromeWin7\\User Data\"",
+            profile, ARRAYSIZE(profile));
+        if (!count || count > ARRAYSIZE(profile) ||
+            !GetEnvironmentVariableW(L"LOCALAPPDATA", NULL, 0))
+            ExitProcess(ERROR_BAD_PATHNAME);
+    }
+    const WCHAR *defaults[] = {
+        profile,
+        has_switch(cmd, L"user-agent") ? L"" : user_agent,
+        has_switch(cmd, L"enable-features") ? L"" : features,
+        has_switch(cmd, L"enable-gpu-compositing") || has_switch(cmd, L"disable-gpu-compositing")
+            ? L"" : software_output,
+    };
+    DWORD total = lstrlenW(cmd) + 1;
+    for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
+        total += lstrlenW(defaults[k]);
+    if (total > 32767)
+        ExitProcess(ERROR_FILENAME_EXCED_RANGE);
+
+    WCHAR *updated = HeapAlloc(GetProcessHeap(), 0, total * sizeof(WCHAR));
+    if (!updated)
+        ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *dest = updated;
+    BOOL quoted = FALSE;
+    while (*cmd && (quoted || (*cmd != L' ' && *cmd != L'\t'))) {
+        if (*cmd == L'"')
+            quoted = !quoted;
+        *dest++ = *cmd++;
+    }
+    for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
+        for (const WCHAR *p = defaults[k]; *p; ++p)
+            *dest++ = *p;
+    lstrcpyW(dest, cmd);
+    *result = updated;
+    return TRUE;
+}
+
+/* Win7 caches GetCommandLineW at process creation. Supply the compatibility
+   switches only to browser callers of the application-local kernel proxy. */
+LPWSTR WINAPI cw7_GetCommandLineW(void){
+    if(!cw7_on_win7() || GetEnvironmentVariableW(L"W7NOINJ",NULL,0))
+        return GetCommandLineW();
+    static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
+    PVOID args=NULL;
+    if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,&args))
+        return GetCommandLineW();
+    return args;
+}
+
+/* Windows 7 drops the DACL on unnamed sections. A name in a fresh,
+   unnamed object directory keeps the section private, preserves Chromium's
+   empty DACL and needs no write access to the session's named objects. */
+static HANDLE cw7_private_section(SECURITY_ATTRIBUTES *sa, DWORD hi, DWORD lo) {
+    typedef NTSTATUS (NTAPI *CreateDirectoryFn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+    typedef NTSTATUS (NTAPI *CreateSectionFn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                               PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+    typedef ULONG (NTAPI *StatusToErrorFn)(NTSTATUS);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    CreateDirectoryFn create_dir = (CreateDirectoryFn)GetProcAddress(nt, "NtCreateDirectoryObject");
+    CreateSectionFn create_section = (CreateSectionFn)GetProcAddress(nt, "NtCreateSection");
+    StatusToErrorFn to_error = (StatusToErrorFn)GetProcAddress(nt, "RtlNtStatusToDosError");
+    if (!create_dir || !create_section || !to_error) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return NULL;
     }
 
-    if(protect&0x11000000){
-        /* SEC_IMAGE_NO_EXECUTE (win8+): strip to plain SEC_IMAGE on win7 */
-        protect=(protect&~0x11000000)|0x1000000;
+    OBJECT_ATTRIBUTES attributes = {sizeof(attributes)};
+    HANDLE directory = NULL, section = NULL;
+    const ACCESS_MASK directory_access = 0x0002 | 0x0004; /* traverse and create object */
+    NTSTATUS status = create_dir(&directory, directory_access, &attributes);
+    if (status >= 0) {
+        UNICODE_STRING name = {sizeof(WCHAR), 2 * sizeof(WCHAR), L"S"};
+        attributes.RootDirectory = directory;
+        attributes.ObjectName = &name;
+        attributes.SecurityDescriptor = sa->lpSecurityDescriptor;
+        attributes.Attributes = sa->bInheritHandle ? OBJ_INHERIT : 0;
+        LARGE_INTEGER size;
+        size.LowPart = lo;
+        size.HighPart = hi;
+        status = create_section(&section, SECTION_ALL_ACCESS, &attributes, &size,
+                                PAGE_READWRITE, SEC_COMMIT, NULL);
+        CloseHandle(directory);
     }
-    HANDLE mr=CreateFileMappingW(hFile,sa,protect,hi,lo,name);
-    if(!mr)cw7lograw("cfmfail",(ULONG_PTR)protect,(ULONG_PTR)hi,(ULONG_PTR)lo,(ULONG_PTR)GetLastError());
-    return mr;
+    SetLastError(status < 0 ? to_error(status) : ERROR_SUCCESS);
+    return section;
 }
-static void cw7logtype(const char*tag,HANDLE h,ULONG_PTR a,ULONG_PTR b){
-    HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
-    SetFilePointer(hf,0,0,2);
-    char buf[256];int n=0;
-    const char*hh="0123456789abcdef";
-    for(const char*p=tag;*p&&n<30;p++)buf[n++]=*p;
-    buf[n++]=' ';
-    /* object type name via NtQueryObject class 2 */
-    typedef LONG (WINAPI *NQO2)(HANDLE,ULONG,PVOID,ULONG,PVOID);
-    static NQO2 nqo;
-    if(!nqo){
-        HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-        if(nt)nqo=(NQO2)GetProcAddress(nt,"NtQueryObject");
+
+HANDLE WINAPI cw7_CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
+                                    DWORD hi, DWORD lo, LPCWSTR name) {
+    if (cw7_on_win7()) {
+        if (file == INVALID_HANDLE_VALUE && !name && sa && sa->lpSecurityDescriptor &&
+            protect == PAGE_READWRITE)
+            return cw7_private_section(sa, hi, lo);
+        if ((protect & 0x11000000) == 0x11000000)
+            protect &= ~0x10000000;
     }
-    if(nqo&&h){
-        unsigned char qb[512];
-        long st=nqo(h,2,qb,sizeof(qb),0);
-        if(st==0){
-            /* scan buffer for UTF16LE ascii run (type name) */
-            buf[n++]='T';
-            int got=0;
-            for(int i=0;i<480;i+=2){
-                if(qb[i]>=32&&qb[i]<127&&qb[i+1]==0&&qb[i+2]>=32&&qb[i+2]<127&&qb[i+3]==0&&qb[i+4]>=32&&qb[i+4]<127&&qb[i+5]==0){
-                    for(int j=i;qb[j]>=32&&qb[j]<127&&qb[j+1]==0&&n<200;j+=2){buf[n++]=(char)qb[j];got++;}
-                    break;
-                }
-            }
-            if(!got)buf[n++]='?';
-            buf[n++]=' ';
-        }
-    }
-    ULONG_PTR v[2]={a,b};
-    for(int k=0;k<2;k++){for(int i=60;i>=0;i-=4)buf[n++]=hh[(int)((v[k]>>i)&15)];buf[n++]=' ';}
-    buf[n++]=13;buf[n++]=10;
-    DWORD w;WriteFile(hf,buf,n,&w,0);
-    CloseHandle(hf);
+    return CreateFileMappingW(file, sa, protect, hi, lo, name);
 }
-static ULONG cw7_granted_access(HANDLE h){
-    typedef LONG (WINAPI *NQO3)(HANDLE,ULONG,PVOID,ULONG,PVOID);
-    static NQO3 nqo;
-    if(!nqo){
-        HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-        if(nt)nqo=(NQO3)GetProcAddress(nt,"NtQueryObject");
-    }
-    if(!nqo)return 0;
-    unsigned char qb[64];
-    memset(qb,0,sizeof(qb));
-    if(nqo(h,1,qb,sizeof(qb),0)!=0)return 0;
-    /* OBJECT_BASIC_INFORMATION x64: granted access at +16? layout:
-       ULONG Attributes(0); ACCESS_MASK GrantedAccess(4); hmm actually:
-       typedef struct { ULONG Attributes; ACCESS_MASK GrantedAccess; ULONG HandleCount; ULONG PointerCount; ULONG PagedPoolCharge; ULONG NonPagedPoolCharge; ULONG Reserved[3]; ULONG NameInfoSize; ULONG TypeInfoSize; ULONG SecurityDescriptorSize; LARGE_INTEGER CreationTime; } � offsets: attr@0, granted@4 */
-    ULONG ga;memcpy(&ga,qb+4,4);
-    return ga;
-}
-static void cw7logname(HANDLE h){
-    typedef LONG (WINAPI *NQO4)(HANDLE,ULONG,PVOID,ULONG,PVOID);
-    static NQO4 nqo;
-    if(!nqo){
-        HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-        if(nt)nqo=(NQO4)GetProcAddress(nt,"NtQueryObject");
-    }
-    if(!nqo)return;
-    unsigned char qb[1024];
-    memset(qb,0,sizeof(qb));
-    if(nqo(h,1,qb,sizeof(qb),0)!=0)return;
-    /* OBJECT_NAME_INFORMATION: UNICODE_STRING name � scan utf16 after offset 16 */
-    HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
-    SetFilePointer(hf,0,0,2);
-    char buf[300];int n=0;
-    const char*t="secname ";
-    for(const char*p=t;*p;p++)buf[n++]=*p;
-    for(int i=16;i<700;i+=2){
-        if(qb[i]>=32&&qb[i]<127&&qb[i+1]==0){
-            int j=i;
-            while(qb[j]>=32&&qb[j]<127&&qb[j+1]==0&&n<280){buf[n++]=(char)qb[j];j+=2;}
-            break;
-        }
-    }
-    buf[n++]=13;buf[n++]=10;
-    DWORD w;WriteFile(hf,buf,n,&w,0);
-    CloseHandle(hf);
-}
+
 static DWORD cw7tick0;
 static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_PTR d2){
     HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
@@ -770,279 +785,10 @@ static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
 }
-typedef LONG (WINAPI *NQSI_T)(ULONG,PVOID,ULONG,PULONG);
-static int cw7_typeidx_built;
-static char cw7_idxname[64][8];
-static void cw7learn_types(void){
-    if(cw7_typeidx_built)return;
-    cw7_typeidx_built=1;
-    memset(cw7_idxname,0,sizeof(cw7_idxname));
-    HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-    if(!nt)return;
-    NQSI_T nqsi=(NQSI_T)GetProcAddress(nt,"NtQuerySystemInformation");
-    if(!nqsi)return;
-    /* create known objects */
-    HANDLE objs[10];const char*names[10]={"Event","Mutant","Sectio","File","Key","IoComp","Thread","Semaph","Timer","Proc"};
-    int nob=0;
-    objs[nob]=CreateEventW(0,0,0,0);names[nob]="Event";nob++;
-    objs[nob]=CreateMutexW(0,0,0);names[nob]="Mutant";nob++;
-    objs[nob]=CreateFileMappingW((HANDLE)-1,0,2,0,4096,0);names[nob]="Sectio";nob++;
-    objs[nob]=CreateFileW(L"NUL",0x80000000,0,0,3,0,0);names[nob]="File";nob++;
-    objs[nob]=CreateIoCompletionPort((HANDLE)-1,0,0,1);names[nob]="IoComp";nob++;
-    objs[nob]=CreateSemaphoreW(0,0,4,0);names[nob]="Semaph";nob++;
-    objs[nob]=CreateWaitableTimerW(0,0,0);names[nob]="Timer";nob++;
-    objs[nob]=OpenProcess(0x1000,0,GetCurrentProcessId());names[nob]="Proc";nob++;
-    /* enumerate system handles */
-    DWORD cap=1<<20;
-    unsigned char*buf=(unsigned char*)HeapAlloc(GetProcessHeap(),0,cap);
-    if(!buf)return;
-    ULONG need=0;LONG st;
-    for(int tries=0;tries<6;tries++){
-        st=nqsi(16,buf,cap,&need);
-        if(st==0)break;
-        if((unsigned long)st==0xc0000004ul&&need>cap){
-            HeapFree(GetProcessHeap(),0,buf);
-            cap=need+65536;
-            buf=(unsigned char*)HeapAlloc(GetProcessHeap(),0,cap);
-            if(!buf)return;
-        } else break;
-    }
-    if(st==0){
-        DWORD self=GetCurrentProcessId();
-        unsigned long cnt=*(unsigned long*)buf;
-        unsigned char*e=buf+8;
-        for(unsigned long i=0;i<cnt;i++,e+=24){
-            unsigned pid;unsigned short hv;unsigned char ti;
-            memcpy(&pid,e,4);ti=e[4];memcpy(&hv,e+6,2);
-            if(pid!=self)continue;
-            if(ti>=64)continue;
-            for(int k=0;k<nob;k++){
-                if((ULONG_PTR)objs[k]==(ULONG_PTR)hv){
-                    for(int j=0;j<6&&names[k][j];j++)cw7_idxname[ti][j]=names[k][j];
-                }
-            }
-        }
-    }
-    for(int k=0;k<nob;k++)if(objs[k])CloseHandle(objs[k]);
-    HeapFree(GetProcessHeap(),0,buf);
-}
-
-static void cw7_global_typename(int idx, char*out, int outsz){
-    /* ObjectTypesInformation (class 3): index i (0-based) corresponds to handle-table type index i+2 */
-    typedef LONG (WINAPI *NQO5)(HANDLE,ULONG,PVOID,ULONG,PULONG);
-    static char names[96][8];
-    static int done;
-    if(!done){
-        done=1;
-        memset(names,0,sizeof(names));
-        HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-        NQO5 nqo=nt?(NQO5)GetProcAddress(nt,"NtQueryObject"):0;
-        if(nqo){
-            DWORD cap=262144;
-            unsigned char*buf=(unsigned char*)HeapAlloc(GetProcessHeap(),0,cap);
-            ULONG need=0;
-            if(buf&&nqo(0,3,buf,cap,&need)==0){
-                ULONG cnt;memcpy(&cnt,buf,4);
-                unsigned char*e=buf+8; /* align: count ULONG then pad to 8 on x64 */
-                for(unsigned long i=0;i<cnt&&i<96;i++){
-                    /* OBJECT_TYPE_INFORMATION: UNICODE_STRING at 0: len@0,maxlen@2,ptr@8(x64) */
-                    unsigned short tlen,tmax;memcpy(&tlen,e,2);memcpy(&tmax,e+2,2);
-                    unsigned char*base=e+104;
-                    /* name chars at base, utf16le ascii */
-                    int pos=(int)(i+2);
-                    if(pos<96){
-                        int n=0;
-                        for(int k=0;k<tlen&&n<7;k++){
-                            unsigned char ch=base[2*k];
-                            if(ch>=32&&ch<127)names[pos][n++]=(char)ch;
-                            else break;
-                        }
-                        names[pos][n]=0;
-                    }
-                    /* next entry: aligned up 8 after name */
-                    unsigned long adv=104+tmax;
-                    adv=(adv+7)&~7ul;
-                    e+=adv;
-                    if(e>=buf+cap)break;
-                }
-            }
-            if(buf)HeapFree(GetProcessHeap(),0,buf);
-            for(int di=0;di<96;di++){
-                if(names[di][0]){
-                    ULONG_PTR t3=0;
-                    for(int k=0;k<4&&names[di][k];k++)t3=(t3<<8)|(unsigned char)names[di][k];
-                    char m2[8];int mn=0;
-                    for(int k=4;k<8&&names[di][k];k++)m2[mn++]=names[di][k];
-                    m2[mn]=0;
-                    ULONG_PTR t4=0;
-                    for(int k=0;k<4&&k<mn;k++)t4=(t4<<8)|(unsigned char)m2[k];
-                    cw7lograw("typtbl",t3,t4,(ULONG_PTR)di,0);
-                }
-            }
-        }
-    }
-    if(idx>=0&&idx<96){
-        int n=0;
-        for(;n<outsz-1&&names[idx][n];n++)out[n]=names[idx][n];
-        out[n]=0;
-    } else out[0]=0;
-}
-
-static int cw7log_remote_type(DWORD spid,HANDLE sh){
-    cw7learn_types();
-    HMODULE nt=GetModuleHandleW(L"ntdll.dll");
-    if(!nt)return -1;
-    NQSI_T nqsi=(NQSI_T)GetProcAddress(nt,"NtQuerySystemInformation");
-    if(!nqsi)return -1;
-    DWORD cap=1<<20;
-    unsigned char*buf=(unsigned char*)HeapAlloc(GetProcessHeap(),0,cap);
-    if(!buf)return -1;
-    ULONG need=0;LONG st;
-    for(int tries=0;tries<6;tries++){
-        st=nqsi(16,buf,cap,&need);
-        if(st==0)break;
-        if((unsigned long)st==0xc0000004ul&&need>cap){
-            HeapFree(GetProcessHeap(),0,buf);
-            cap=need+65536;
-            buf=(unsigned char*)HeapAlloc(GetProcessHeap(),0,cap);
-            if(!buf)return -1;
-        } else break;
-    }
-    if(st!=0){HeapFree(GetProcessHeap(),0,buf);return -1;}
-    unsigned long cnt=*(unsigned long*)buf;
-    unsigned char*e=buf+8;
-    unsigned want=(unsigned)(ULONG_PTR)sh;
-    unsigned char fti=0xff;unsigned facc=0;
-    for(unsigned long i=0;i<cnt;i++,e+=24){
-        unsigned pid;unsigned short hv;
-        memcpy(&pid,e,4);memcpy(&hv,e+6,2);
-        if(pid==spid&&hv==(unsigned short)want){fti=e[4];memcpy(&facc,e+16,4);break;}
-    }
-    HeapFree(GetProcessHeap(),0,buf);
-    if(fti==0xff){cw7lograw("dupnf",(ULONG_PTR)spid,(ULONG_PTR)want,0,0);return -1;}
-    /* pack type name chars */
-    ULONG_PTR t1=0;
-    const char*nm=cw7_idxname[fti<64?fti:63];
-    for(int i=0;i<4&&nm[i];i++)t1=(t1<<8)|(unsigned char)nm[i];
-    cw7lograw("duprt",(ULONG_PTR)spid,t1,(ULONG_PTR)fti,(ULONG_PTR)facc);
-    {
-        char gn[8];gn[0]=0;
-        cw7_global_typename((int)fti,gn,8);
-        ULONG_PTR t2=0;
-        for(int i=0;i<4&&gn[i];i++)t2=(t2<<8)|(unsigned char)gn[i];
-        cw7lograw("duprg",(ULONG_PTR)spid,t2,(ULONG_PTR)fti,(ULONG_PTR)sh);
-    }
-    return (int)fti;
-}
-
 BOOL WINAPI cw7_DuplicateHandle(HANDLE sp,HANDLE sh,HANDLE tp,HANDLE*th,DWORD acc,BOOL inh,DWORD opt){
-    /* win10 empty-DACL emulation: chromium probes read-only shared memory by
-       duplicating with exactly FILE_MAP_WRITE (0x2) same-process. Emulate exact
-       win10 semantics: test write access of the HANDLE itself via MapViewOfFile
-       (granted access only, no DACL re-check). */
-    DWORD self0=GetCurrentProcessId();
-    if(acc==2&&opt==0&&!inh&&GetProcessId(sp)==self0&&GetProcessId(tp)==self0){
-        /* win10 read-only enforcement emulation: chromium probes by dup with
-           exactly FILE_MAP_WRITE (0x2). win7 grants expanded access ignoring
-           the DACL, so emulate via MapViewOfFile on the HANDLE's real granted
-           access. Only applies to section objects. */
-        /* precise emulation: query the handle's real granted access via
-           NtQueryObject ObjectBasicInformation (win7 MapViewOfFile does not
-           strictly enforce handle access, so the map test is unreliable).
-           if the handle lacks SECTION_MAP_WRITE the probe MUST fail (win10
-           empty-DACL semantics: access expansion denied). */
-        typedef LONG (WINAPI *NQO4)(HANDLE,ULONG,PVOID,ULONG,PULONG);
-        static NQO4 nqo4;
-        static int nqo4_init;
-        if(!nqo4_init){nqo4_init=1;nqo4=(NQO4)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject");}
-        DWORD granted=0xffffffff;
-        if(nqo4){
-            unsigned char ob[128];memset(ob,0,sizeof(ob));
-            if(nqo4(sh,0/*ObjectBasicInformation*/,ob,sizeof(ob),0)==0){
-                granted=*(DWORD*)(ob+4);
-            }
-        }
-        if(granted!=0xffffffff&&!(granted&0x2)){
-            cw7lograw("probero",(ULONG_PTR)self0,(ULONG_PTR)sh,(ULONG_PTR)granted,0);
-            SetLastError(5);
-            return FALSE;
-        }
-        /* handle genuinely writable or unknown: fall through to real dup */
-    }
-    BOOL r=DuplicateHandle(sp,sh,tp,th,acc,inh,opt);
-    DWORD err=GetLastError();
-    /* full logging: pid, sameself bits, acc, err-or-zero � cross-process dups only */
-    DWORD self=GetCurrentProcessId();
-    DWORD spid=sp?GetProcessId(sp):0;
-    DWORD tpid=tp?GetProcessId(tp):0;
-    int cross=(spid&&spid!=self)||(tpid&&tpid!=self);
-    if(r&&spid==self&&tpid!=self){
-        /* log object type of successful pushes */
-        typedef LONG (WINAPI *NQO3)(HANDLE,ULONG,PVOID,ULONG,PULONG);
-        static NQO3 nqo3;
-        static int nqo3_init;
-        if(!nqo3_init){nqo3_init=1;nqo3=(NQO3)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject");}
-        if(nqo3){
-            unsigned char qb3[512];memset(qb3,0,sizeof(qb3));
-            if(nqo3(sh,2,qb3,sizeof(qb3),0)==0){
-                unsigned short*nm3=(unsigned short*)(qb3+16);
-                ULONG_PTR t3=0;
-                for(int i=0;i<5&&nm3[i];i++)t3=(t3<<8)|(nm3[i]&0xff);
-                cw7lograw("push_t",(ULONG_PTR)self,t3,(ULONG_PTR)acc,(ULONG_PTR)tpid);
-            }
-        }
-    }
-    if(cross||!r){
-        ULONG_PTR info=((ULONG_PTR)spid<<32)|tpid;
-        cw7lograw(r?"dupx":"dupf",(ULONG_PTR)self,info,(ULONG_PTR)acc,(ULONG_PTR)(r?0:err));
-        if(!r){
-            static int mb_done;
-            if(!mb_done){mb_done=1;cw7lograw("modbase",(ULONG_PTR)GetModuleHandleW(0),(ULONG_PTR)GetModuleHandleW(L"chrome.dll"),(ULONG_PTR)GetModuleHandleW(L"w7k32.dll"),0);}
-            typedef USHORT (WINAPI *RCSB)(ULONG,ULONG,PVOID*,PULONG);
-            static RCSB rcsb;
-            static int rcsb_init;
-            PVOID fr[6];ULONG hsh=0;USHORT nf=0;
-            if(!rcsb_init){rcsb_init=1;rcsb=(RCSB)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlCaptureStackBackTrace");}
-            if(rcsb)nf=rcsb(1,6,fr,&hsh);
-            for(int fi=0;fi<nf;fi++)cw7lograw("dupstk",(ULONG_PTR)self,(ULONG_PTR)fr[fi],(ULONG_PTR)err,(ULONG_PTR)fi);
-            cw7lograw("dupfh",(ULONG_PTR)self,(ULONG_PTR)sh,(ULONG_PTR)__builtin_return_address(0),(ULONG_PTR)err);
-        }
-        if(!r&&sh){
-            /* generic err6 fabrication: invalid source handle on cross-process
-               transfer -- substitute a benign read-only section so the mojo
-               wire-format receives a valid handle instead of dropping the msg */
-            /* fabrication removed: return honest failure */
-            if(spid&&spid!=self){
-                int fti=cw7log_remote_type(spid,sh);
-                if(fti==39){
-                    /* EtwRegistration handles can't be duped on win7; fake with a benign event */
-                    HANDLE ev=CreateEventW(0,1,0,0);
-                    if(ev){*th=ev;SetLastError(0);cw7lograw("dupfake",(ULONG_PTR)self,(ULONG_PTR)sh,0,0);return TRUE;}
-                }
-            }
-            /* identify the failing object's type via NtQueryObject class 2 ascii run */
-            typedef LONG (WINAPI *NQO)(HANDLE,ULONG,PVOID,ULONG,PULONG);
-            static NQO nqo2;
-            static int nqo_init;
-            if(!nqo_init){nqo_init=1;nqo2=(NQO)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject");}
-            if(nqo2){
-                unsigned char qb[512];memset(qb,0,sizeof(qb));
-                if(nqo2(sh,2,qb,sizeof(qb),0)==0){
-                    char tn[40];int ti=0;
-                    unsigned short*tp16=(unsigned short*)(qb+16);
-                    for(int i=0;i<19;i++){unsigned short ch=tp16[i];if(ch<32||ch>126)break;tn[ti++]=(char)ch;}
-                    tn[ti]=0;
-                    /* log: type chars as ascii hex-packed: first 4 chars */
-                    ULONG_PTR t1=0;
-                    for(int i=0;i<4&&i<ti;i++)t1=(t1<<8)|(unsigned char)tn[i];
-                    cw7lograw("dupft",(ULONG_PTR)self,t1,(ULONG_PTR)ti,(ULONG_PTR)(ULONG_PTR)sh);
-                }
-            }
-        }
-    }
-    if(!r)SetLastError(err);
-    return r;
+    return DuplicateHandle(sp,sh,tp,th,acc,inh,opt);
 }
+
 /* STARTUPINFOEXW layout pieces we need */
 typedef struct {
     DWORD cb; LPSTR lpReserved; LPWSTR lpDesktop; LPWSTR lpTitle;

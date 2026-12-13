@@ -18,7 +18,7 @@ EXPORTS
     CreateIconIndirect=user32.CreateIconIndirect
     CreatePopupMenu=user32.CreatePopupMenu
     CreateWindowExA=user32.CreateWindowExA
-    CreateWindowExW=user32.CreateWindowExW
+    CreateWindowExW=cw7_CreateWindowExW
     CreateWindowStationW=user32.CreateWindowStationW
     DdeClientTransaction=user32.DdeClientTransaction
     DdeConnect=user32.DdeConnect

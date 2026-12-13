@@ -85,7 +85,7 @@ EXPORTS
     GetCommModemStatus=kernel32.GetCommModemStatus
     GetCommState=kernel32.GetCommState
     GetCommandLineA=kernel32.GetCommandLineA
-    GetCommandLineW=kernel32.GetCommandLineW
+    GetCommandLineW=cw7_GetCommandLineW
     GetComputerNameExW=kernel32.GetComputerNameExW
     GetComputerNameW=kernel32.GetComputerNameW
     GetConsoleDisplayMode=kernel32.GetConsoleDisplayMode
@@ -251,7 +251,7 @@ EXPORTS
     LeaveCriticalSection=kernel32.LeaveCriticalSection
     LoadLibraryA=kernel32.LoadLibraryA
     LoadLibraryExA=kernel32.LoadLibraryExA
-    LoadLibraryExW=kernel32.LoadLibraryExW
+    LoadLibraryExW=cw7_LoadLibraryExW
     LoadLibraryW=kernel32.LoadLibraryW
     LoadResource=kernel32.LoadResource
     LocalAlloc=kernel32.LocalAlloc

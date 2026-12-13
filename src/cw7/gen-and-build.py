@@ -44,9 +44,12 @@ for dll, funcs in gap['delay_missing'].items():
 # functions that exist on win7 but with reduced semantics; we override with
 # our own implementations instead of forwarding
 OVERRIDES = {
+    'user32.dll': {'CreateWindowExW'},
     'advapi32.dll': {'CreateProcessAsUserW','CreateProcessWithTokenW'},
-    'kernel32.dll': {'AssignProcessToJobObject','CreateJobObjectW','SetInformationJobObject','IsProcessInJob','QueryInformationJobObject','InitializeCriticalSectionEx','CreateProcessW','SetHandleInformation','CloseHandle','CreateFileMappingW','DuplicateHandle','InitializeProcThreadAttributeList','UpdateProcThreadAttribute','DeleteProcThreadAttributeList','GetProcAddress','VirtualAlloc','VirtualFree','MapViewOfFile','ExitProcess','TerminateProcess','RaiseException'},
+    'kernel32.dll': {'GetCommandLineW','AssignProcessToJobObject','CreateJobObjectW','SetInformationJobObject','IsProcessInJob','QueryInformationJobObject','InitializeCriticalSectionEx','CreateProcessW','SetHandleInformation','CloseHandle','CreateFileMappingW','DuplicateHandle','InitializeProcThreadAttributeList','UpdateProcThreadAttribute','DeleteProcThreadAttributeList','GetProcAddress','VirtualAlloc','VirtualFree','MapViewOfFile','ExitProcess','TerminateProcess','RaiseException'},
 }
+
+OVERRIDES['kernel32.dll'].add('LoadLibraryExW')
 
 built = []
 for dll, proxy in PROXY.items():
@@ -88,6 +91,8 @@ for dll, proxy in PROXY.items():
            '-Itools/zig-windows-x86_64-0.13.0/lib/libc/include/any-windows-any',
            '-o', outdll, 'src/cw7/cw7impl.c', defpath,
            '-lkernel32', '-lbcrypt', '-lws2_32', '-Wl,-e,DllMainCRTStartup']
+    if dll == 'user32.dll':
+        cmd.extend(['-DCW7_USER32', '-luser32', '-lcomctl32'])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print('BUILD FAIL', proxy)

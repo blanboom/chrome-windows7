@@ -19,6 +19,9 @@ PROXY = {
 }
 
 def patch(path):
+    proxies = PROXY.copy()
+    if os.path.basename(path).lower() == 'chrome.exe':
+        proxies[b'ntdll.dll'] = b'w7nt.dll'
     data = bytearray(open(path, 'rb').read())
     pe = pefile.PE(path, fast_load=True)
     pe.parse_data_directories(directories=[
@@ -28,8 +31,8 @@ def patch(path):
     for entries in (getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []), getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', [])):
         for entry in entries:
             dll = entry.dll.lower()
-            if dll in PROXY:
-                offsets.append((entry.dll_offset if hasattr(entry, 'dll_offset') else None, dll))
+            if dll in proxies:
+                offsets.append((getattr(entry, 'dll_offset', None), dll, len(dll)))
     # pefile entries don't expose dll_offset directly; compute manually below
     if not offsets or offsets[0][0] is None:
         offsets = []
@@ -59,7 +62,7 @@ def patch(path):
                     end = bytes(data).index(b'\x00', off)
                     name = bytes(data[off:end])
                 nl = name.lower()
-                if nl in PROXY:
+                if nl in proxies:
                     offsets.append((pe.get_offset_from_rva(name_rva), nl, len(name)))
     pe.close()
     if not offsets:
@@ -67,7 +70,7 @@ def patch(path):
         return 0
     total = 0
     for off, orig, namelen in offsets:
-        rep = PROXY[orig]
+        rep = proxies[orig]
         assert len(rep) <= namelen
         cur = bytes(data[off:off + namelen])
         assert cur.lower() == orig, (cur, orig)
