@@ -93,8 +93,14 @@ def stage(work, offline):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
         if file.name in {"chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
-                          "optimization_guide_internal.dll", "chrome_pwa_launcher.exe"}:
+                          "optimization_guide_internal.dll"}:
             patch_imports(str(file))
+
+    # Windows copies this helper alone into each web app's profile directory.
+    # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
+    subprocess.run(["g++", "-std=c++20", "-static", "-Os", "-s", "-municode", "-mwindows",
+                    f'-DCHROME_VERSION=L"{VERSION}"', HERE / "pwa_launcher.cc",
+                    "-o", version / "chrome_pwa_launcher.exe", "-ladvapi32"], check=True)
 
     shim = ROOT / "src/win7-fix"
     subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib", "-shared",
