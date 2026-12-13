@@ -1,0 +1,220 @@
+"""Build a Win7 EXE from Google's x64 standalone Chrome installer.
+
+Run on Windows with Python 3.11+, w64devkit (g++ and windres), makecab,
+7-Zip, Zig 0.13, pefile and pywin32. Keep both EXEs outside the checkout.
+"""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+from urllib.request import urlopen
+
+import win32api
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+VERSION = "159.0.8154.59"
+OFFLINE_SHA256 = "cf56f362007a61886934db6569d3b96b20a8147256dad5c8d79cadd77b621f0f"
+REVISION = "bc287c876c84be24b80a1d214a07e4203a9843c8"
+SOURCE = f"https://chromium.googlesource.com/chromium/src/+/{REVISION}/"
+MINI = Path("chrome/installer/mini_installer")
+
+
+def fetch(path, fmt="TEXT"):
+    with urlopen(f"{SOURCE}{path.as_posix()}?format={fmt}", timeout=90) as response:
+        data = response.read()
+    return base64.b64decode(data) if fmt == "TEXT" else json.loads(data[5:])
+
+
+def fetch_sources(work):
+    dest = work / MINI
+    dest.mkdir(parents=True)
+    entries = fetch(MINI, "JSON")["entries"]
+
+    def download(entry):
+        name = entry["name"]
+        if not name.endswith((".cc", ".h")) or name.endswith(("_test.cc", "_unittest.cc", "_exe_main.cc")):
+            return
+        data = fetch(MINI / name)
+        blob = b"blob %d\0" % len(data) + data
+        if hashlib.sha1(blob).hexdigest() != entry["id"]:
+            raise ValueError(f"Unexpected Chromium source for {name}")
+        (dest / name).write_bytes(data)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(download, entries))
+    # Upstream extracts next to the EXE, which fails on offline media.
+    # Keep Chromium's randomized, ACL-protected subdirectory in %TEMP%.
+    mini = dest / "mini_installer.cc"
+    source = mini.read_text(encoding="utf-8")
+    original = """  // Create a directory next to the current module.
+  return GetModuleDir(module, &base_path) &&
+         CreateWorkDir(base_path.get(), work_dir, exit_code);"""
+    replacement = """  DWORD len = ::GetTempPathW(base_path.capacity(), base_path.get());
+  if (!len || len >= base_path.capacity()) {
+    *exit_code = ProcessExitResult(UNABLE_TO_GET_WORK_DIRECTORY);
+    return false;
+  }
+  return CreateWorkDir(base_path.get(), work_dir, exit_code);"""
+    if source.count(original) != 1:
+        raise ValueError("Unexpected mini_installer work directory implementation")
+    mini.write_text(source.replace(original, replacement), encoding="utf-8")
+    # The standalone build uses MinGW's CRT and the unbranded configuration.
+    for folder in ("base", "build"):
+        (work / folder).mkdir()
+    (work / "base/compiler_specific.h").write_text("#define UNSAFE_TODO(...) __VA_ARGS__\n")
+    (work / "build/branding_buildflags.h").write_text("#define BUILDFLAG(flag) 0\n")
+    return fetch(Path("LICENSE"))
+
+
+def stage(work, offline):
+    with offline.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != OFFLINE_SHA256:
+            raise ValueError(f"Expected Google's standalone Chrome {VERSION} x64 installer")
+
+    # Only extract the browser from the offline bundle. No setup process runs.
+    inner = f"{VERSION}_chrome_installer.exe"
+    for args in (["x", offline, "updater.7z"], ["e", "updater.7z", "-r", inner],
+                 ["x", inner, "chrome.7z"], ["x", "chrome.7z"]):
+        subprocess.run(["7z", *args], cwd=work, check=True)
+
+    app = work / "Chrome-bin"
+    version = app / VERSION
+    (version / "os_update_handler.exe").unlink(missing_ok=True)
+    patch_pe = runpy.run_path(str(ROOT / "src/cw7/patch-pe-version.py"))["patch_pe"]
+    patch_imports = runpy.run_path(str(ROOT / "src/cw7/patch-module-names.py"))["patch"]
+    for file in app.rglob("*"):
+        if file.suffix.lower() in {".exe", ".dll"}:
+            patch_pe(file)
+        if file.name in {"chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
+                          "optimization_guide_internal.dll"}:
+            patch_imports(str(file))
+
+    # Windows copies this helper alone into each web app's profile directory.
+    # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
+    subprocess.run(["g++", "-std=c++20", "-static", "-Os", "-s", "-municode", "-mwindows",
+                    f'-DCHROME_VERSION=L"{VERSION}"', HERE / "pwa_launcher.cc",
+                    "-o", version / "chrome_pwa_launcher.exe", "-ladvapi32"], check=True)
+
+    shim = ROOT / "src/win7-fix"
+    subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib", "-shared",
+                    "-O2", "-s", shim / "win7fix.c", shim / "version-shim.def",
+                    "-lkernel32", "-ladvapi32", "-Wl,-e,DllMain", "-o", "version.dll"],
+                   cwd=work, check=True)
+    proxies = ROOT / "artifacts/proxies"
+    # Rebuild modified proxies. The prebuilt Winsock DLL has a custom
+    # ordinal map and must not be replaced by a plain linker output.
+    zig_lib = Path(json.loads(subprocess.check_output(["zig", "env"]))["lib_dir"])
+    cw7 = ROOT / "src/cw7"
+    rebuild = {
+        "w7k32.dll": [cw7 / "cw7impl.c", proxies / "w7k32.dll.def"],
+        "w7u32.dll": [cw7 / "cw7impl.c", proxies / "w7u32.dll.def",
+                      "-DCW7_USER32", "-luser32", "-lcomctl32"],
+        "w7nt.dll": [cw7 / "w7nt.c", cw7 / "w7nt.def", "-lntdll"],
+    }
+    for name, inputs in rebuild.items():
+        subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-shared", "-nostdlib",
+                        "-fno-stack-protector", "-O2", "-s", "-isystem",
+                        zig_lib / "libc/include/any-windows-any",
+                        *inputs,
+                        "-lkernel32", "-lbcrypt", "-lws2_32", "-Wl,-e,DllMainCRTStartup",
+                        "-o", name], cwd=work, check=True)
+    for dest in (app, version):
+        for pattern in ("api-ms-*.dll", "w7*.dll"):
+            for file in proxies.glob(pattern):
+                if file.name not in rebuild:
+                    shutil.copyfile(file, dest / file.name)
+        for name in rebuild:
+            shutil.copyfile(work / name, dest / name)
+        for name in ("dcomp.dll", "d3d12.dll"):
+            shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
+        shutil.copy(proxies / "bcryptprimitives.dll", dest)
+        shutil.copy(work / "version.dll", dest)
+    return app
+
+
+def cabinet(work, app):
+    commands = [
+        ".OPTION EXPLICIT", ".Set CabinetNameTemplate=chrome.cab",
+        ".Set DiskDirectoryTemplate=package", ".Set MaxDiskSize=0",
+        ".Set Cabinet=on", ".Set Compress=on", ".Set CompressionType=MSZIP",
+        ".Set MaxCabinetSize=0", ".Set FolderSizeThreshold=0",
+    ]
+    count = 0
+    for file in sorted(app.rglob("*")):
+        if not file.is_file() or file.name.lower() == "verorig.dll":
+            continue
+        if file.suffix.lower() == ".msi" or file.name.lower() in {
+            "updater.exe", "googleupdate.exe", "googleupdater.exe", "setup.exe",
+            "os_update_handler.exe", "updater.7z",
+        }:
+            raise ValueError(f"Unexpected installer component {file.name}")
+        commands.append(f'"{file}" "{file.relative_to(app)}"')
+        count += 1
+    (work / "package.ddf").write_text("\n".join(commands) + "\n", encoding="mbcs")
+    with (work / "makecab.log").open("w") as log:
+        subprocess.run(["makecab", "/f", "package.ddf"], cwd=work, check=True, stdout=log)
+    return count
+
+
+def compile_installer(work, version, count, license_text, output):
+    shutil.copy(HERE / "setup.manifest", work)
+    archive = (work / "package/chrome.cab").read_bytes()
+    digest = ", ".join(f"0x{byte:02x}" for byte in hashlib.sha256(archive).digest())
+    (work / "payload.h").write_text(
+        f'constexpr DWORD kFileCount = {count};\nconstexpr wchar_t kVersion[] = L"{version}";\n'
+        f"constexpr BYTE kCabSha256[] = {{{digest}}};\n"
+    )
+    (work / "setup.rc").write_text('1 24 "setup.manifest"\n')
+    subprocess.run(["windres", "setup.rc", "-O", "coff", "-o", "manifest.o"],
+                   cwd=work, check=True)
+    common = ["g++", "-std=c++20", "-static", "-Os", "-s", "-DUNICODE", "-D_UNICODE",
+              "-DNOMINMAX", "-I.", "-mwindows", "manifest.o"]
+    subprocess.run([*common, "-municode", HERE / "setup.cc", "-o", "setup.exe",
+                    "-lsetupapi", "-lshlwapi", "-ladvapi32", "-lshell32", "-lole32", "-luuid",
+                    "-lcrypt32"],
+                   cwd=work, check=True)
+    exe = work / "installer.exe"
+    sources = [f for f in sorted((work / MINI).glob("*.cc"))
+               if not f.name.endswith(("_test.cc", "_unittest.cc", "_exe_main.cc"))]
+    subprocess.run([*common, HERE / "mini_main.cc", *sources, "-o", exe,
+                    "-ladvapi32", "-lshell32", "-lcabinet"], cwd=work, check=True)
+    # Chromium scans BN for an uncompressed setup executable and Chrome archive.
+    update = win32api.BeginUpdateResource(str(exe), False)
+    try:
+        win32api.UpdateResource(update, "BN", "CHROME.CAB", archive)
+        win32api.UpdateResource(update, "BN", "SETUP.EXE", (work / "setup.exe").read_bytes())
+        win32api.UpdateResource(update, 10, "CHROMIUM_LICENSE", license_text)
+    except BaseException:
+        win32api.EndUpdateResource(update, True)
+        raise
+    win32api.EndUpdateResource(update, False)
+    exe.replace(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("offline", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    offline = args.offline.resolve()
+    output = args.output.resolve()
+    if output == offline or output.suffix.lower() != ".exe":
+        parser.error("Choose a different EXE for the output")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        work = Path(folder)
+        app = stage(work, offline)
+        license_text = fetch_sources(work)
+        count = cabinet(work, app)
+        compile_installer(work, VERSION, count, license_text, output)
+
+
+if __name__ == "__main__":
+    main()

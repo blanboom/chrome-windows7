@@ -1,0 +1,9 @@
+LIBRARY w7n32
+EXPORTS
+    DsRoleFreeMemory=netapi32.DsRoleFreeMemory
+    DsRoleGetPrimaryDomainInformation=netapi32.DsRoleGetPrimaryDomainInformation
+    NetApiBufferFree=netapi32.NetApiBufferFree
+    NetFreeAadJoinInformation=cw7_NetFreeAadJoinInformation
+    NetGetAadJoinInformation=cw7_NetGetAadJoinInformation
+    NetGetJoinInformation=netapi32.NetGetJoinInformation
+    NetUserGetInfo=netapi32.NetUserGetInfo

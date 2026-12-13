@@ -1,0 +1,21 @@
+LIBRARY w7wh
+EXPORTS
+    WinHttpAddRequestHeaders=winhttp.WinHttpAddRequestHeaders
+    WinHttpCloseHandle=winhttp.WinHttpCloseHandle
+    WinHttpConnect=winhttp.WinHttpConnect
+    WinHttpCrackUrl=winhttp.WinHttpCrackUrl
+    WinHttpCreateProxyResolver=cw7_WinHttpCreateProxyResolver
+    WinHttpFreeProxyResult=cw7_WinHttpFreeProxyResult
+    WinHttpGetIEProxyConfigForCurrentUser=winhttp.WinHttpGetIEProxyConfigForCurrentUser
+    WinHttpGetProxyForUrl=winhttp.WinHttpGetProxyForUrl
+    WinHttpGetProxyForUrlEx=cw7_WinHttpGetProxyForUrlEx
+    WinHttpGetProxyResult=cw7_WinHttpGetProxyResult
+    WinHttpOpen=winhttp.WinHttpOpen
+    WinHttpOpenRequest=winhttp.WinHttpOpenRequest
+    WinHttpQueryHeaders=winhttp.WinHttpQueryHeaders
+    WinHttpReadData=winhttp.WinHttpReadData
+    WinHttpReceiveResponse=winhttp.WinHttpReceiveResponse
+    WinHttpSendRequest=winhttp.WinHttpSendRequest
+    WinHttpSetStatusCallback=winhttp.WinHttpSetStatusCallback
+    WinHttpSetTimeouts=winhttp.WinHttpSetTimeouts
+    WinHttpWriteData=winhttp.WinHttpWriteData

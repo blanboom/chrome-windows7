@@ -1,0 +1,7 @@
+LIBRARY api-ms-win-core-realtime-l1-1-1.dll
+EXPORTS
+QueryInterruptTime=kernel32.QueryUnbiasedInterruptTime
+QueryInterruptTimePrecise=kernel32.QueryUnbiasedInterruptTime
+QueryThreadCycleTime=kernel32.QueryThreadCycleTime
+QueryUnbiasedInterruptTime=kernel32.QueryUnbiasedInterruptTime
+QueryUnbiasedInterruptTimePrecise=kernel32.QueryUnbiasedInterruptTime

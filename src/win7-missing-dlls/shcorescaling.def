@@ -1,0 +1,5 @@
+LIBRARY "api-ms-win-shcore-scaling-l1-1-1.dll"
+EXPORTS
+GetDpiForMonitor=GetDpiForMonitor_Impl
+GetScaleFactorForMonitor=GetScaleFactorForMonitor_Impl
+SetProcessDpiAwareness=SetProcessDpiAwareness_Impl

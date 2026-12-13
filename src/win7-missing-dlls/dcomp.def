@@ -1,0 +1,4 @@
+LIBRARY "dcomp.dll"
+EXPORTS
+DCompositionCreateDevice=DCompositionCreateDevice_Impl
+DCompositionCreateSurfaceHandle=DCompositionCreateSurfaceHandle_Impl

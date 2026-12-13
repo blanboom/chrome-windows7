@@ -1,0 +1,16 @@
+EXPORTS
+GetFileVersionInfoA=verorig.GetFileVersionInfoA
+GetFileVersionInfoByHandle=verorig.GetFileVersionInfoByHandle
+GetFileVersionInfoExW=verorig.GetFileVersionInfoExW
+GetFileVersionInfoSizeA=verorig.GetFileVersionInfoSizeA
+GetFileVersionInfoSizeExW=verorig.GetFileVersionInfoSizeExW
+GetFileVersionInfoSizeW=verorig.GetFileVersionInfoSizeW
+GetFileVersionInfoW=verorig.GetFileVersionInfoW
+VerFindFileA=verorig.VerFindFileA
+VerFindFileW=verorig.VerFindFileW
+VerInstallFileA=verorig.VerInstallFileA
+VerInstallFileW=verorig.VerInstallFileW
+VerLanguageNameA=verorig.VerLanguageNameA
+VerLanguageNameW=verorig.VerLanguageNameW
+VerQueryValueA=verorig.VerQueryValueA
+VerQueryValueW=verorig.VerQueryValueW

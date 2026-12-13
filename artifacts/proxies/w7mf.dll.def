@@ -1,0 +1,25 @@
+LIBRARY w7mf
+EXPORTS
+    MFCreateAlignedMemoryBuffer=mfplat.MFCreateAlignedMemoryBuffer
+    MFCreateAsyncResult=mfplat.MFCreateAsyncResult
+    MFCreateAttributes=mfplat.MFCreateAttributes
+    MFCreateDXGIDeviceManager=cw7_MFCreateDXGIDeviceManager
+    MFCreateDXGISurfaceBuffer=cw7_MFCreateDXGISurfaceBuffer
+    MFCreateEventQueue=mfplat.MFCreateEventQueue
+    MFCreateMediaBufferWrapper=mfplat.MFCreateMediaBufferWrapper
+    MFCreateMediaEvent=mfplat.MFCreateMediaEvent
+    MFCreateMediaType=mfplat.MFCreateMediaType
+    MFCreateMemoryBuffer=mfplat.MFCreateMemoryBuffer
+    MFCreatePresentationDescriptor=mfplat.MFCreatePresentationDescriptor
+    MFCreateSample=mfplat.MFCreateSample
+    MFCreateStreamDescriptor=mfplat.MFCreateStreamDescriptor
+    MFCreateWaveFormatExFromMFMediaType=mfplat.MFCreateWaveFormatExFromMFMediaType
+    MFFrameRateToAverageTimePerFrame=mfplat.MFFrameRateToAverageTimePerFrame
+    MFGetSystemTime=mfplat.MFGetSystemTime
+    MFInitMediaTypeFromWaveFormatEx=mfplat.MFInitMediaTypeFromWaveFormatEx
+    MFLockDXGIDeviceManager=cw7_MFLockDXGIDeviceManager
+    MFSerializeAttributesToStream=mfplat.MFSerializeAttributesToStream
+    MFShutdown=mfplat.MFShutdown
+    MFStartup=mfplat.MFStartup
+    MFTEnumEx=mfplat.MFTEnumEx
+    MFUnlockDXGIDeviceManager=cw7_MFUnlockDXGIDeviceManager

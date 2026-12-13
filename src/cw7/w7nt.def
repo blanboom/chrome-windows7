@@ -1,0 +1,5 @@
+LIBRARY w7nt
+EXPORTS
+    NtQueryInformationProcess=cw7_QueryProcess
+    NtQueryObject=ntdll.NtQueryObject
+    RtlInitUnicodeString=ntdll.RtlInitUnicodeString
