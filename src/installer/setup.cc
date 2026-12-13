@@ -1,6 +1,7 @@
 // Win7 setup worker for Chromium's mini_installer. Uses the native cabinet
 // decoder so the target machine needs neither an archive tool nor a runtime.
 #include <windows.h>
+#include <wincrypt.h>
 #include <setupapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -182,6 +183,22 @@ UINT CALLBACK ExtractFile(void* context, UINT message, UINT_PTR first, UINT_PTR)
     return FILEOP_DOIT;
 }
 
+// Check the actual staged bytes against the digest built into this worker.
+// The original mini_installer path may have changed since setup started.
+void VerifyCabinet(HANDLE file, DWORD size) {
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    Check(mapping != nullptr);
+    auto bytes = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size));
+    CloseHandle(mapping);
+    Check(bytes != nullptr);
+    BYTE hash[sizeof(kCabSha256)];
+    DWORD length = sizeof(hash);
+    BOOL ok = CryptHashCertificate2(L"SHA256", 0, nullptr, bytes, size, hash, &length);
+    UnmapViewOfFile(bytes);
+    if (!ok || length != sizeof(hash) || memcmp(hash, kCabSha256, sizeof(hash)))
+        throw static_cast<DWORD>(ERROR_INVALID_DATA);
+}
+
 void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialog) {
     HMODULE module = LoadLibraryExW(source.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
     Check(module != nullptr);
@@ -191,14 +208,20 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     const void* data = LockResource(LoadResource(module, resource));
     Check(data && size);
     const wstring cab = stage + L"\\chrome.cab";
-    HANDLE file = CreateFileW(cab.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+    HANDLE file = CreateFileW(cab.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     Check(file != INVALID_HANDLE_VALUE);
     DWORD written = 0;
     BOOL ok = WriteFile(file, data, size, &written, nullptr);
-    CloseHandle(file);
     FreeLibrary(module);
-    Check(ok && written == size);
+    try {
+        Check(ok && written == size);
+        VerifyCabinet(file, size);
+    } catch (...) {
+        CloseHandle(file);
+        throw;
+    }
+    CloseHandle(file);
     Extraction state{stage, dialog};
     ok = SetupIterateCabinetW(cab.c_str(), 0, ExtractFile, &state);
     CheckStatus(state.error);

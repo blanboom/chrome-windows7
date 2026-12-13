@@ -159,8 +159,11 @@ def cabinet(work, app):
 
 def compile_installer(work, version, count, license_text, output):
     shutil.copy(HERE / "setup.manifest", work)
+    archive = (work / "package/chrome.cab").read_bytes()
+    digest = ", ".join(f"0x{byte:02x}" for byte in hashlib.sha256(archive).digest())
     (work / "payload.h").write_text(
         f'constexpr DWORD kFileCount = {count};\nconstexpr wchar_t kVersion[] = L"{version}";\n'
+        f"constexpr BYTE kCabSha256[] = {{{digest}}};\n"
     )
     (work / "setup.rc").write_text('1 24 "setup.manifest"\n')
     subprocess.run(["windres", "setup.rc", "-O", "coff", "-o", "manifest.o"],
@@ -168,7 +171,8 @@ def compile_installer(work, version, count, license_text, output):
     common = ["g++", "-std=c++20", "-static", "-Os", "-s", "-DUNICODE", "-D_UNICODE",
               "-DNOMINMAX", "-I.", "-mwindows", "manifest.o"]
     subprocess.run([*common, "-municode", HERE / "setup.cc", "-o", "setup.exe",
-                    "-lsetupapi", "-lshlwapi", "-ladvapi32", "-lshell32", "-lole32", "-luuid"],
+                    "-lsetupapi", "-lshlwapi", "-ladvapi32", "-lshell32", "-lole32", "-luuid",
+                    "-lcrypt32"],
                    cwd=work, check=True)
     exe = work / "installer.exe"
     sources = [f for f in sorted((work / MINI).glob("*.cc"))
@@ -178,7 +182,7 @@ def compile_installer(work, version, count, license_text, output):
     # Chromium scans BN for an uncompressed setup executable and Chrome archive.
     update = win32api.BeginUpdateResource(str(exe), False)
     try:
-        win32api.UpdateResource(update, "BN", "CHROME.CAB", (work / "package/chrome.cab").read_bytes())
+        win32api.UpdateResource(update, "BN", "CHROME.CAB", archive)
         win32api.UpdateResource(update, "BN", "SETUP.EXE", (work / "setup.exe").read_bytes())
         win32api.UpdateResource(update, 10, "CHROMIUM_LICENSE", license_text)
     except BaseException:
