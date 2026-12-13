@@ -455,12 +455,8 @@ static BOOL __stdcall fix_CloseHandle(HANDLE h){
         if(!ntqo)ntqo=(NtQueryObject_t)(ULONG_PTR)-1;
     }
     if(ntqo!=(NtQueryObject_t)(ULONG_PTR)-1){
-        char buf[64];
-        long st=ntqo(h,0,buf,sizeof(buf),0); /* ObjectBasicInformation */
-        if(st!=0){
-            /* invalid or unqueryable handle: swallow rather than crash */
-            return TRUE;
-        }
+        ULONG info[14]; /* PUBLIC_OBJECT_BASIC_INFORMATION */
+        if(ntqo(h,0,info,sizeof(info),0)==(long)0xC0000008)return TRUE;
     }
     /* valid handle: close via NtClose directly to avoid kernelbase raise paths */
     if(!pNtClose){
@@ -1265,70 +1261,6 @@ static LONG __stdcall veh_delaylog(EXCPTRS* ep){
 }
 
 
-/* ---------- command line augmentation via PEB rewrite ----------
-   No hooks: replace the process command line buffer before any chrome
-   code runs (we execute in version.dll DllMain, ahead of everything). */
-__declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
-__declspec(dllimport) void* __stdcall HeapAlloc(HANDLE,DWORD,SIZE_T);
-
-static const unsigned short EXTRA_W[]={
-' ','-','-','e','n','a','b','l','e','-','f','e','a','t','u','r','e','s','=',
-'O','p','t','i','m','i','z','a','t','i','o','n','H','i','n','t','s',',',
-'O','n','D','e','v','i','c','e','A','i','D','e','f','a','u','l','t','E','n','a','b','l','e','d',',','G','l','i','c',',','N','e','t','w','o','r','k','S','e','r','v','i','c','e','I','n','P','r','o','c','e','s','s','2',
-' ','-','-','e','n','a','b','l','e','-','u','n','s','a','f','e','-','w','e','b','g','p','u',
-' ','-','-','u','s','e','-','w','e','b','g','p','u','-','a','d','a','p','t','e','r','=','s','w','i','f','t','s','h','a','d','e','r',
-' ','-','-','e','n','a','b','l','e','-','u','n','s','a','f','e','-','s','w','i','f','t','s','h','a','d','e','r',
-' ','-','-','u','s','e','-','g','l','=','a','n','g','l','e',
-' ','-','-','u','s','e','-','a','n','g','l','e','=','s','w','i','f','t','s','h','a','d','e','r',
-' ','-','-','h','i','d','e','-','c','r','a','s','h','-','r','e','s','t','o','r','e','-','b','u','b','b','l','e',0};
-
-static int contains_w(const unsigned short* hay,const char* needle){
-    for(;*hay;hay++){
-        const char*n=needle;const unsigned short*h=hay;
-        while(*n&&*h==(unsigned short)*n){n++;h++;}
-        if(!*n)return 1;
-    }
-    return 0;
-}
-
-/* UNICODE_STRING at RTL_USER_PROCESS_PARAMETERS+0x70 (x64).
-   PEB at gs:[0x60]; ProcessParameters at PEB+0x20 */
-static void augment_peb_commandline(void){
-    ULONG_PTR peb;
-    __asm__ volatile("movq %%gs:0x60,%0":"=r"(peb));
-    if(!peb){logline("pebfix","nopeb");return;}
-    ULONG_PTR rupp=*(ULONG_PTR*)(peb+0x20);
-    if(!rupp){logline("pebfix","norupp");return;}
-    /* UNICODE_STRING CommandLine at rupp+0x70: len@0x70 maxlen@0x72 buffer@0x78 */
-    unsigned short len=*(unsigned short*)(rupp+0x70);
-    unsigned short** pbuf=(unsigned short**)(rupp+0x78);
-    unsigned short* buf=*pbuf;
-    if(!buf||!len){logline("pebfix","nocmd");return;}
-    unsigned int nch=len/2;
-    if(contains_w(buf,"--type=")){
-        logline("pebfix","subprocess-skip");
-        return;
-    }
-    if(contains_w(buf,"--enable-unsafe-webgpu")){logline("pebfix","already");return;}
-    int el=0;while(EXTRA_W[el])el++;
-    unsigned int total=nch+el+1;
-    unsigned short* nb=(unsigned short*)HeapAlloc(GetProcessHeap(),0,total*2);
-    if(!nb){logline("pebfix","nomem");return;}
-    unsigned int i;
-    for(i=0;i<nch;i++)nb[i]=buf[i];
-    for(int j=0;j<el;j++)nb[i++]=(unsigned short)EXTRA_W[j];
-    nb[i]=0;
-    *pbuf=nb;
-    *(unsigned short*)(rupp+0x70)=(unsigned short)(i*2);
-    *(unsigned short*)(rupp+0x72)=(unsigned short)(total*2);
-    logline("pebfix","applied");
-    /* log the tail of the rewritten command line for verification */
-    {char tb[300];int tn=0;unsigned int start=(i>220)?(i-220):0;
-     for(unsigned int k=start;k<i&&tn<280;k++){unsigned short c=nb[k];tb[tn++]=(char)(c<128?c:'?');}
-     tb[tn]=0;logline("pebtail",tb);}
-}
-
-/* ---------- command line augmentation (invisible feature flags) ---------- */
 /* ---------- worker thread ---------- */
 static unsigned short wchrome[]={'c','h','r','o','m','e','.','d','l','l',0};
 
@@ -1626,11 +1558,6 @@ BOOL __stdcall DllMain(HMODULE h,DWORD reason,void* res){
                 GPA_t gp=g_orig_gpa;
                 if(gp)pRtlCaptureStackBackTrace=(RCSBT_t)gp(nt2,"RtlCaptureStackBackTrace");
              }}
-            /* patch the exe module immediately: its IAT is already resolved at
-               DllMain time, so the very first command-line read sees our flags */
-#ifndef TESTBASE
-            if(!env_flag("W7NOINJ"))augment_peb_commandline();
-#endif
             HANDLE t=CreateThread(NULL,0,(void*(__stdcall*)(void*))worker,NULL,0,NULL);
             if(t)CloseHandle(t);
         }
