@@ -606,48 +606,83 @@ static const WCHAR features[] =
     L" --enable-features=OptimizationHints,OnDeviceAiDefaultEnabled,Glic,NetworkServiceInProcess2";
 static const WCHAR software_output[] = L" --disable-gpu-compositing";
 
-static int contains_w(const unsigned short* hay,const char* needle){
-    for(;*hay;hay++){
-        const char*n=needle;const unsigned short*h=hay;
-        while(*n&&*h==(unsigned short)*n){n++;h++;}
-        if(!*n)return 1;
+/* Recognize whole switches before the URL/file association separator.
+   Avoid loading shell32 while chrome_elf is initializing. */
+static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
+    while (*args) {
+        while (*args == L' ' || *args == L'\t')
+            ++args;
+        const WCHAR *start = args;
+        BOOL quoted = FALSE;
+        while (*args && (quoted || (*args != L' ' && *args != L'\t'))) {
+            if (*args == L'"')
+                quoted = !quoted;
+            ++args;
+        }
+        if (*start == L'"')
+            ++start;
+        if (start[0] != L'-' || start[1] != L'-')
+            continue;
+        start += 2;
+        if (start == args || *start == L'"')
+            break;
+        const WCHAR *key = name;
+        while (*key && *start == *key) {
+            ++start;
+            ++key;
+        }
+        if (*key)
+            continue;
+        if (start == args || *start == L'=' || *start == L'"')
+            return TRUE;
     }
-    return 0;
+    return FALSE;
 }
 
-static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result){
-    WCHAR *buf=GetCommandLineW();
-    *result=buf;
-    if(contains_w(buf,"--type="))return TRUE;
-    unsigned int nch=lstrlenW(buf);
-    /* Keep explicit options and the -- separator used by URL associations. */
-    const WCHAR* defaults[] = {
-        contains_w(buf,"--user-agent=") ? L"" : user_agent,
-        contains_w(buf,"--enable-features=") ? L"" : features,
-        contains_w(buf,"--enable-gpu-compositing") || contains_w(buf,"--disable-gpu-compositing")
+static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result) {
+    WCHAR *cmd = GetCommandLineW();
+    *result = cmd;
+    if (has_switch(cmd, L"type"))
+        return TRUE;
+
+    // A first run must never migrate the user's existing Chrome 109 profile.
+    WCHAR profile[MAX_PATH + 32] = L"";
+    if (!has_switch(cmd, L"user-data-dir")) {
+        DWORD count = ExpandEnvironmentStringsW(
+            L" --user-data-dir=\"%LOCALAPPDATA%\\Google\\ChromeWin7\\User Data\"",
+            profile, ARRAYSIZE(profile));
+        if (!count || count > ARRAYSIZE(profile) ||
+            !GetEnvironmentVariableW(L"LOCALAPPDATA", NULL, 0))
+            ExitProcess(ERROR_BAD_PATHNAME);
+    }
+    const WCHAR *defaults[] = {
+        profile,
+        has_switch(cmd, L"user-agent") ? L"" : user_agent,
+        has_switch(cmd, L"enable-features") ? L"" : features,
+        has_switch(cmd, L"enable-gpu-compositing") || has_switch(cmd, L"disable-gpu-compositing")
             ? L"" : software_output,
     };
-    unsigned int total=nch+1;
-    for(unsigned int k=0;k<3;k++)
-        for(const WCHAR* p=defaults[k];*p;++p)++total;
-    if(total>32767 || total==nch+1)return TRUE;
+    DWORD total = lstrlenW(cmd) + 1;
+    for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
+        total += lstrlenW(defaults[k]);
+    if (total > 32767)
+        ExitProcess(ERROR_FILENAME_EXCED_RANGE);
 
-    unsigned int pos=0;
-    int quoted=0;
-    while(pos<nch){
-        if(buf[pos]=='"')quoted=!quoted;
-        if(!quoted && (buf[pos]==' ' || buf[pos]==9))break;
-        pos++;
+    WCHAR *updated = HeapAlloc(GetProcessHeap(), 0, total * sizeof(WCHAR));
+    if (!updated)
+        ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *dest = updated;
+    BOOL quoted = FALSE;
+    while (*cmd && (quoted || (*cmd != L' ' && *cmd != L'\t'))) {
+        if (*cmd == L'"')
+            quoted = !quoted;
+        *dest++ = *cmd++;
     }
-    WCHAR* nb=HeapAlloc(GetProcessHeap(),0,total*sizeof(WCHAR));
-    if(!nb)return TRUE;
-    unsigned int i=0;
-    while(i<pos){nb[i]=buf[i];i++;}
-    for(unsigned int k=0;k<3;k++)
-        for(const WCHAR* p=defaults[k];*p;++p)nb[i++]=*p;
-    while(pos<nch)nb[i++]=buf[pos++];
-    nb[i]=0;
-    *result=nb;
+    for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
+        for (const WCHAR *p = defaults[k]; *p; ++p)
+            *dest++ = *p;
+    lstrcpyW(dest, cmd);
+    *result = updated;
     return TRUE;
 }
 

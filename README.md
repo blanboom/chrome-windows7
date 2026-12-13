@@ -13,6 +13,7 @@
 在 Windows Server 2022 宿主上用 QEMU 启动 Win7 SP1 x64 + KB2670838。安装包来自 Google Chrome 159.0.8154.59 x64 独立离线 EXE。当前为实验版。
 
 - 桌面窗口可显示地址栏、网页文字和图像。使用 Win7 User-Agent 和软件窗口合成，浏览器启动时保留用户显式传入的选项。
+- 默认使用独立的 `%LOCALAPPDATA%\Google\ChromeWin7\User Data`，避免升级旧版 Chrome 的个人资料。显式指定 `--user-data-dir` 时使用指定目录。
 - 实测多进程浏览器和渲染器运行，启动参数中无 `--no-sandbox`。Win7 缺少 AppContainer，完整的现代沙箱隔离尚未验证。
 - HTTPS、DOM、JavaScript 和测试 Cookie 重启后读回通过。H.264 和 VP9 测试片能解码并回读像素。DevTools 分别报告 FFmpegVideoDecoder 和 VpxVideoDecoder，两者均为软件解码。
 - WebGL 2 随机着色器回读通过。独立的 QEMU 实验通过 Vulkan 转发到宿主 Tesla T4，桌面仍为软件合成。未验证 PCI 直通和硬件视频解码。
