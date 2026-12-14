@@ -1,5 +1,8 @@
 /* cw7impl.c - implementations of Win8+ APIs missing on Windows 7.
    Linked into each w7*.dll proxy; the per-dll .def decides which are exported. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 static int cw7_on_win7(void);
 #include <winternl.h>
@@ -11,6 +14,26 @@ static int cw7_on_win7(void);
 #ifndef ERROR_NOT_FOUND_LARGE
 #define ERROR_NOT_FOUND_LARGE 1168L
 #endif
+
+/* cw7 local libc helpers: the proxy DLLs are linked -nostdlib. */
+void *memset(void *dst, int c, size_t n) {
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    while (n--) *d++ = (unsigned char)c;
+    return dst;
+}
+void *memcpy(void *dst, const void *src, size_t n) {
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    volatile const unsigned char *s = (volatile const unsigned char *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+char *strchr(const char *s, int c) {
+    while (*s) {
+        if (*s == (char)c) return (char *)s;
+        ++s;
+    }
+    return c ? NULL : (char *)s;
+}
 
 int _tls_index = 0;
 BOOL WINAPI DllMainCRTStartup(void *h, unsigned long reason, void *r) {
@@ -32,8 +55,11 @@ BOOL WINAPI cw7_InitializeCriticalSectionEx(LPCRITICAL_SECTION lpCriticalSection
         if (nt) rtl = (rtlfn)GetProcAddress(nt, "RtlInitializeCriticalSectionEx");
         if (!rtl) rtl = (rtlfn)-1;
     }
+    /* Win7's RtlInitializeCriticalSectionEx rejects the Win8.1+ high flag
+       bits (for example RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO). Keep
+       the low documented bits and drop flags the Win7 implementation tests. */
+    Flags &= ~0xF8000000u;
     if (rtl != (rtlfn)-1) return rtl(lpCriticalSection, dwSpinCount, Flags) >= 0 ? TRUE : FALSE;
-    (void)Flags;
     return InitializeCriticalSectionAndSpinCount(lpCriticalSection, dwSpinCount);
 }
 
@@ -128,6 +154,21 @@ HMODULE WINAPI cw7_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
     }
     SetLastError(ERROR_INVALID_PARAMETER);
     return NULL;
+}
+
+/* LoadLibraryExA is the ANSI counterpart used by Dawn's DynamicLib.  Win7
+   without KB2533623 rejects the safe-search flags; fall back to the legacy
+   loader instead of failing the load outright. */
+HMODULE WINAPI cw7_LoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags) {
+    HMODULE module = LoadLibraryExA(name, file, flags);
+    if (module || GetLastError() != ERROR_INVALID_PARAMETER || !name || file ||
+        (flags != LOAD_LIBRARY_SEARCH_SYSTEM32 && flags != LOAD_LIBRARY_SEARCH_DEFAULT_DIRS &&
+         flags != (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) ||
+        !cw7_on_win7())
+        return module;
+    if (strchr(name, '\\') || strchr(name, '/'))
+        return LoadLibraryExA(name, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    return LoadLibraryA(name);
 }
 
 BOOL WINAPI cw7_SetProcessInformation(HANDLE h, int cls, LPVOID info, DWORD size) {
@@ -483,7 +524,10 @@ void __stdcall cw7_ExitProcess(UINT code){
         ULONG_PTR lo=cb+0x1000,hi=cb+0x13000000;
         ULONG_PTR hits[6];int nh=0;
         ULONG_PTR*p=sp;
+        NT_TIB *tib=(NT_TIB *)NtCurrentTeb();
+        ULONG_PTR stack_hi=(ULONG_PTR)tib->StackBase;
         for(int i=0;i<400&&nh<6;i++,p++){
+            if((ULONG_PTR)(p+1)>stack_hi)break;
             ULONG_PTR v=*p;
             if(v>=lo&&v<hi)hits[nh++]=v-lo+0x1000;
         }
@@ -533,7 +577,10 @@ BOOL __stdcall cw7_TerminateProcess(HANDLE h,UINT code){
         for(int w=0;w<3;w++){
             ULONG_PTR hits[6];int nh=0;
             ULONG_PTR*p=sp;
+            NT_TIB *tib=(NT_TIB *)NtCurrentTeb();
+            ULONG_PTR stack_hi=(ULONG_PTR)tib->StackBase;
             for(int i=0;i<300&&nh<6;i++,p++){
+                if((ULONG_PTR)(p+1)>stack_hi)break;
                 ULONG_PTR v=*p;
                 if(v>=lo&&v<hi)hits[nh++]=v-lo+0x1000;
             }
@@ -604,7 +651,19 @@ static const WCHAR user_agent[] =
     L"(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36\"";
 static const WCHAR features[] =
     L" --enable-features=OptimizationHints,OnDeviceAiDefaultEnabled,Glic,NetworkServiceInProcess2";
+/* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
+   driver package asks us to spoof it. Physical Win7 GPU drivers keep their
+   native ANGLE/D3D path instead of being forced onto software Vulkan. */
+static const WCHAR gpu_defaults[] =
+    L" --use-gl=angle --use-angle=swiftshader --enable-unsafe-webgpu"
+    L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader";
 static const WCHAR software_output[] = L" --disable-gpu-compositing";
+
+static BOOL cw7_gpu_mesh_swiftshader(void) {
+    WCHAR value[16];
+    DWORD n = GetEnvironmentVariableW(L"VKREMOTE_SPOOF_SWIFTSHADER", value, 16);
+    return n && n < 16 && value[0] != L'0';
+}
 
 /* Recognize whole switches before the URL/file association separator.
    Avoid loading shell32 while chrome_elf is initializing. */
@@ -639,9 +698,12 @@ static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
     return FALSE;
 }
 
+static WCHAR *browser_args;
+
 static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result) {
     WCHAR *cmd = GetCommandLineW();
-    *result = cmd;
+    (void)result;
+    browser_args = cmd;
     if (has_switch(cmd, L"type"))
         return TRUE;
 
@@ -660,6 +722,10 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
         profile,
         has_switch(cmd, L"user-agent") ? L"" : user_agent,
         has_switch(cmd, L"enable-features") ? L"" : features,
+        !cw7_gpu_mesh_swiftshader() ||
+                has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
+                has_switch(cmd, L"use-webgpu-adapter")
+            ? L"" : gpu_defaults,
         has_switch(cmd, L"enable-gpu-compositing") || has_switch(cmd, L"disable-gpu-compositing")
             ? L"" : software_output,
     };
@@ -683,7 +749,7 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
         for (const WCHAR *p = defaults[k]; *p; ++p)
             *dest++ = *p;
     lstrcpyW(dest, cmd);
-    *result = updated;
+    browser_args = updated;
     return TRUE;
 }
 
@@ -693,10 +759,9 @@ LPWSTR WINAPI cw7_GetCommandLineW(void){
     if(!cw7_on_win7() || GetEnvironmentVariableW(L"W7NOINJ",NULL,0))
         return GetCommandLineW();
     static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
-    PVOID args=NULL;
-    if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,&args))
+    if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,NULL))
         return GetCommandLineW();
-    return args;
+    return browser_args ? browser_args : GetCommandLineW();
 }
 
 /* Windows 7 drops the DACL on unnamed sections. A name in a fresh,
