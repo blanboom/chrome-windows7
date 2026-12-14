@@ -55,8 +55,11 @@ BOOL WINAPI cw7_InitializeCriticalSectionEx(LPCRITICAL_SECTION lpCriticalSection
         if (nt) rtl = (rtlfn)GetProcAddress(nt, "RtlInitializeCriticalSectionEx");
         if (!rtl) rtl = (rtlfn)-1;
     }
+    /* Win7's RtlInitializeCriticalSectionEx rejects the Win8.1+ high flag
+       bits (for example RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO). Keep
+       the low documented bits and drop flags the Win7 implementation tests. */
+    Flags &= ~0xF8000000u;
     if (rtl != (rtlfn)-1) return rtl(lpCriticalSection, dwSpinCount, Flags) >= 0 ? TRUE : FALSE;
-    (void)Flags;
     return InitializeCriticalSectionAndSpinCount(lpCriticalSection, dwSpinCount);
 }
 
@@ -695,9 +698,12 @@ static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
     return FALSE;
 }
 
+static WCHAR *browser_args;
+
 static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result) {
     WCHAR *cmd = GetCommandLineW();
-    *result = cmd;
+    (void)result;
+    browser_args = cmd;
     if (has_switch(cmd, L"type"))
         return TRUE;
 
@@ -743,7 +749,7 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
         for (const WCHAR *p = defaults[k]; *p; ++p)
             *dest++ = *p;
     lstrcpyW(dest, cmd);
-    *result = updated;
+    browser_args = updated;
     return TRUE;
 }
 
@@ -753,10 +759,9 @@ LPWSTR WINAPI cw7_GetCommandLineW(void){
     if(!cw7_on_win7() || GetEnvironmentVariableW(L"W7NOINJ",NULL,0))
         return GetCommandLineW();
     static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
-    PVOID args=NULL;
-    if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,&args))
+    if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,NULL))
         return GetCommandLineW();
-    return args;
+    return browser_args ? browser_args : GetCommandLineW();
 }
 
 /* Windows 7 drops the DACL on unnamed sections. A name in a fresh,
