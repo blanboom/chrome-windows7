@@ -487,77 +487,10 @@ static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c,ULONG_P
 __declspec(dllimport) DWORD WINAPI GetProcessId(HANDLE h);
 __declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char* n);
 void __stdcall cw7_ExitProcess(UINT code){
-    void*ra=__builtin_return_address(0);
-    ULONG_PTR cb=(ULONG_PTR)GetModuleHandleA("chrome.dll");
-    ULONG_PTR eb=(ULONG_PTR)GetModuleHandleA(0);
-    /* pack --type= chars from PEB cmdline for process-type identification */
-    ULONG_PTR tpk=0;
-    {
-        ULONG_PTR peb;__asm__ volatile("movq %%gs:0x60,%0":"=r"(peb));
-        ULONG_PTR pp=*(ULONG_PTR*)(peb+0x20);
-        unsigned short*cl=*(unsigned short**)(pp+0x70+8);
-        if(cl){
-            for(int i=0;i<4096;i++){
-                unsigned short ch=cl[i];
-                if(!ch)break;
-                if(ch=='-'&&cl[i+1]=='-'&&cl[i+2]=='t'&&cl[i+3]=='y'&&cl[i+4]=='p'&&cl[i+5]=='e'&&cl[i+6]=='='){
-                    for(int k=0;k<4;k++){
-                        unsigned short c2=cl[i+7+k];
-                        if(c2<32||c2>126)break;
-                        tpk=(tpk<<8)|(c2&0xff);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    cw7lograw("exitp",code,(ULONG_PTR)ra,cb,tpk);
-    cw7lograw("exeb",eb,0,0,0);
-    {   /* proper frame walk: ntdll RtlCaptureStackBackTrace resolves x64 unwind */
-        typedef USHORT (WINAPI *RCSB2)(ULONG,ULONG,PVOID*,PULONG);
-        static RCSB2 r2;
-        static int r2i;
-        PVOID fr[16];ULONG hs=0;USHORT nf=0;
-        if(!r2i){r2i=1;r2=(RCSB2)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlCaptureStackBackTrace");}
-        if(r2)nf=r2(1,12,fr,&hs);
-        for(int fi=0;fi<nf;fi+=3)
-            cw7lograw("xbt",(ULONG_PTR)fr[fi],(ULONG_PTR)(fi+1<nf?fr[fi+1]:0),(ULONG_PTR)(fi+2<nf?fr[fi+2]:0),(ULONG_PTR)fi);
-    }
-    if(cb){
-        ULONG_PTR marker=0;
-        ULONG_PTR*sp=(ULONG_PTR*)&marker;
-        ULONG_PTR lo=cb+0x1000,hi=cb+0x13000000;
-        ULONG_PTR hits[6];int nh=0;
-        ULONG_PTR*p=sp;
-        NT_TIB *tib=(NT_TIB *)NtCurrentTeb();
-        ULONG_PTR stack_hi=(ULONG_PTR)tib->StackBase;
-        for(int i=0;i<400&&nh<6;i++,p++){
-            if((ULONG_PTR)(p+1)>stack_hi)break;
-            ULONG_PTR v=*p;
-            if(v>=lo&&v<hi)hits[nh++]=v-lo+0x1000;
-        }
-        if(nh)cw7lograw("xpstk",hits[0],nh>1?hits[1]:0,nh>2?hits[2]:0,nh>3?hits[3]:0);
-        if(nh>4)cw7lograw("xpst2",hits[4],hits[5],0,0);
-    }
     ExitProcess(code);
 }
 /* raiseinterception: log full backtrace+params for chrome fatal raises (e0000008) */
 void __stdcall cw7_RaiseException(DWORD code,DWORD flags,DWORD nargs,const ULONG_PTR* args){
-    if(code==0xe0000008UL||code==0xe0000009UL){
-        cw7lograw("rxcp",code,(ULONG_PTR)nargs,args?args[0]:0,(ULONG_PTR)(nargs>1?args[1]:0));
-        if(nargs>2)cw7lograw("rxcp2",args[2],nargs>3?args[3]:0,0,0);
-        typedef USHORT (WINAPI *RCSB3)(ULONG,ULONG,PVOID*,PULONG);
-        static RCSB3 r3;
-        static int r3i;
-        PVOID fr[18];ULONG hs3=0;USHORT nf=0;
-        if(!r3i){r3i=1;r3=(RCSB3)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlCaptureStackBackTrace");}
-        if(r3)nf=r3(1,15,fr,&hs3);
-        for(int fi=0;fi<nf;fi+=3)
-            cw7lograw("rxbt",(ULONG_PTR)fr[fi],(ULONG_PTR)(fi+1<nf?fr[fi+1]:0),(ULONG_PTR)(fi+2<nf?fr[fi+2]:0),(ULONG_PTR)fi);
-        /* module bases for offline offset math */
-        cw7lograw("rxmb",(ULONG_PTR)GetModuleHandleA(0),(ULONG_PTR)GetModuleHandleA("chrome.dll"),(ULONG_PTR)GetModuleHandleA("KERNELBASE.dll"),0);
-    }
-    /* forward to real RaiseException via kernel32 lookup that bypasses our own export */
     typedef void (__stdcall *RE_T)(DWORD,DWORD,DWORD,const ULONG_PTR*);
     static RE_T realre;
     static int rei;
@@ -569,37 +502,6 @@ void __stdcall cw7_RaiseException(DWORD code,DWORD flags,DWORD nargs,const ULONG
     if(realre)realre(code,flags,nargs,args);
 }
 BOOL __stdcall cw7_TerminateProcess(HANDLE h,UINT code){
-    void*ra=__builtin_return_address(0);
-    DWORD pid=h?GetProcessId(h):0;
-    ULONG_PTR cb=(ULONG_PTR)GetModuleHandleA("chrome.dll");
-    cw7lograw("termx",(ULONG_PTR)pid,code,(ULONG_PTR)ra,cb);
-    /* scan stack for return addresses into chrome.dll image to reconstruct chain */
-    if(cb){
-        ULONG_PTR marker=0;
-        ULONG_PTR*sp=(ULONG_PTR*)&marker;
-        ULONG_PTR lo=cb+0x1000,hi=cb+0x13000000;
-        for(int i=0;i<10;i++){}
-        for(int w=0;w<3;w++){
-            ULONG_PTR hits[6];int nh=0;
-            ULONG_PTR*p=sp;
-            NT_TIB *tib=(NT_TIB *)NtCurrentTeb();
-            ULONG_PTR stack_hi=(ULONG_PTR)tib->StackBase;
-            for(int i=0;i<300&&nh<6;i++,p++){
-                if((ULONG_PTR)(p+1)>stack_hi)break;
-                ULONG_PTR v=*p;
-                if(v>=lo&&v<hi)hits[nh++]=v-lo+0x1000;
-            }
-            cw7lograw("stkscan",nh>0?hits[0]:0,nh>1?hits[1]:0,nh>2?hits[2]:0,nh>3?hits[3]:0);
-            if(nh>4)cw7lograw("stksc2",hits[4],hits[5],0,0);
-            break;
-        }
-    }
-    /* verification-neuter experiment: browser kills children ~950ms after spawn
-       when broker/sandbox target verification fails on win7. block cross-process
-       termination so children survive and prove functionality. self-exit ok. */
-    if(pid&&pid!=GetCurrentProcessId()){
-        cw7lograw("termx2",pid,code,(ULONG_PTR)ra,0);
-    }
     return TerminateProcess(h,code);
 }
 BOOL WINAPI cw7_CloseHandle(HANDLE h){
