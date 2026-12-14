@@ -250,7 +250,7 @@ EXPORTS
     LCMapStringW=kernel32.LCMapStringW
     LeaveCriticalSection=kernel32.LeaveCriticalSection
     LoadLibraryA=kernel32.LoadLibraryA
-    LoadLibraryExA=kernel32.LoadLibraryExA
+    LoadLibraryExA=cw7_LoadLibraryExA
     LoadLibraryExW=cw7_LoadLibraryExW
     LoadLibraryW=kernel32.LoadLibraryW
     LoadResource=kernel32.LoadResource
