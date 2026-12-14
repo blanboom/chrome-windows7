@@ -661,7 +661,8 @@ static const WCHAR features[] =
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
 static const WCHAR gpu_defaults[] =
     L" --use-gl=angle --use-angle=swiftshader-webgl"
-    L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader";
+    L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader"
+    L" --enable-unsafe-webgpu";
 
 static BOOL cw7_gpu_mesh_swiftshader(void) {
     WCHAR value[16];
