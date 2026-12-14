@@ -16,6 +16,7 @@ EXPORTS
     CompareStringW=kernel32.CompareStringW
     ConnectNamedPipe=kernel32.ConnectNamedPipe
     CopyFileW=kernel32.CopyFileW
+    CopyFileExW=kernel32.CopyFileExW
     CreateDirectoryW=kernel32.CreateDirectoryW
     CreateEventA=kernel32.CreateEventA
     CreateEventW=kernel32.CreateEventW
@@ -29,6 +30,7 @@ EXPORTS
     CreateMutexA=kernel32.CreateMutexA
     CreateMutexW=kernel32.CreateMutexW
     CreateNamedPipeW=kernel32.CreateNamedPipeW
+    CreatePipe=kernel32.CreatePipe
     CreateProcessW=cw7_CreateProcessW
     CreateRemoteThread=kernel32.CreateRemoteThread
     CreateSemaphoreA=kernel32.CreateSemaphoreA
@@ -37,6 +39,7 @@ EXPORTS
     CreateToolhelp32Snapshot=kernel32.CreateToolhelp32Snapshot
     CreateWaitableTimerExW=kernel32.CreateWaitableTimerExW
     DebugBreak=kernel32.DebugBreak
+    DecodePointer=kernel32.DecodePointer
     DeleteCriticalSection=kernel32.DeleteCriticalSection
     DeleteFileA=kernel32.DeleteFileA
     DeleteFileW=kernel32.DeleteFileW
@@ -203,6 +206,7 @@ EXPORTS
     GetVolumePathNamesForVolumeNameW=kernel32.GetVolumePathNamesForVolumeNameW
     GetWindowsDirectoryA=kernel32.GetWindowsDirectoryA
     GetWindowsDirectoryW=kernel32.GetWindowsDirectoryW
+    GetWriteWatch=kernel32.GetWriteWatch
     GlobalAlloc=kernel32.GlobalAlloc
     GlobalFree=kernel32.GlobalFree
     GlobalLock=kernel32.GlobalLock
@@ -294,6 +298,7 @@ EXPORTS
     ReadConsoleW=kernel32.ReadConsoleW
     ReadDirectoryChangesW=kernel32.ReadDirectoryChangesW
     ReadFile=kernel32.ReadFile
+    ReadFileEx=kernel32.ReadFileEx
     ReadProcessMemory=kernel32.ReadProcessMemory
     RegisterWaitForSingleObject=kernel32.RegisterWaitForSingleObject
     ReleaseMutex=kernel32.ReleaseMutex
@@ -347,6 +352,8 @@ EXPORTS
     SetThreadExecutionState=kernel32.SetThreadExecutionState
     SetThreadInformation=cw7_SetThreadInformation
     SetThreadPriority=kernel32.SetThreadPriority
+    SetThreadErrorMode=kernel32.SetThreadErrorMode
+    SetThreadStackGuarantee=cw7_SetThreadStackGuarantee
     SetThreadPriorityBoost=kernel32.SetThreadPriorityBoost
     SetUnhandledExceptionFilter=kernel32.SetUnhandledExceptionFilter
     SetWaitableTimer=kernel32.SetWaitableTimer
@@ -398,7 +405,11 @@ EXPORTS
     Wow64GetThreadContext=kernel32.Wow64GetThreadContext
     WriteConsoleW=kernel32.WriteConsoleW
     WriteFile=kernel32.WriteFile
+    WriteFileEx=kernel32.WriteFileEx
     WriteProcessMemory=kernel32.WriteProcessMemory
+    CreateSymbolicLinkW=kernel32.CreateSymbolicLinkW
+    IsDBCSLeadByteEx=kernel32.IsDBCSLeadByteEx
+    UnlockFile=kernel32.UnlockFile
     lstrcmpW=kernel32.lstrcmpW
     lstrcmpiA=kernel32.lstrcmpiA
     lstrcmpiW=kernel32.lstrcmpiW

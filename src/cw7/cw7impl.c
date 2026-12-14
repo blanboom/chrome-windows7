@@ -181,6 +181,11 @@ BOOL WINAPI cw7_SetProcessMitigationPolicy(int policy, PVOID buffer, SIZE_T len)
     return TRUE;
 }
 
+BOOL WINAPI cw7_SetThreadStackGuarantee(PULONG guarantee) {
+    if (guarantee) *guarantee = 0;
+    return TRUE;
+}
+
 BOOL WINAPI cw7_SetThreadInformation(HANDLE h, int cls, LPVOID info, DWORD size) {
     (void)h; (void)cls; (void)info; (void)size;
     return TRUE;
@@ -655,14 +660,20 @@ static const WCHAR features[] =
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
 static const WCHAR gpu_defaults[] =
-    L" --use-gl=angle --use-angle=swiftshader --enable-unsafe-webgpu"
+    L" --use-gl=angle --use-angle=swiftshader-webgl"
     L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader";
-static const WCHAR software_output[] = L" --disable-gpu-compositing";
 
 static BOOL cw7_gpu_mesh_swiftshader(void) {
     WCHAR value[16];
     DWORD n = GetEnvironmentVariableW(L"VKREMOTE_SPOOF_SWIFTSHADER", value, 16);
-    return n && n < 16 && value[0] != L'0';
+    if (n && n < 16 && value[0] != L'0')
+        return TRUE;
+    /* The gpu-mesh driver package records its server endpoint system-wide.
+       Processes launched from an existing shell do not reliably inherit a
+       machine environment variable, so use the driver configuration itself as
+       the signal that the SwiftShader-named remote Vulkan driver is present. */
+    return GetFileAttributesW(L"C:\\ProgramData\\vkremote\\server.txt") !=
+           INVALID_FILE_ATTRIBUTES;
 }
 
 /* Recognize whole switches before the URL/file association separator.
@@ -707,27 +718,16 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     if (has_switch(cmd, L"type"))
         return TRUE;
 
-    // Isolate desktop data from Chrome 109. Headless creates its own
-    // temporary profile unless the caller explicitly chooses one.
-    WCHAR profile[MAX_PATH + 32] = L"";
-    if (!has_switch(cmd, L"user-data-dir") && !has_switch(cmd, L"headless")) {
-        DWORD count = ExpandEnvironmentStringsW(
-            L" --user-data-dir=\"%LOCALAPPDATA%\\Google\\ChromeWin7\\User Data\"",
-            profile, ARRAYSIZE(profile));
-        if (!count || count > ARRAYSIZE(profile) ||
-            !GetEnvironmentVariableW(L"LOCALAPPDATA", NULL, 0))
-            ExitProcess(ERROR_BAD_PATHNAME);
-    }
+    // Keep Chrome's default user-data directory. App-Bound Encryption is
+    // deliberately disabled by Chromium when a custom profile directory is
+    // injected, so this compatibility layer must not add one.
     const WCHAR *defaults[] = {
-        profile,
         has_switch(cmd, L"user-agent") ? L"" : user_agent,
         has_switch(cmd, L"enable-features") ? L"" : features,
         !cw7_gpu_mesh_swiftshader() ||
                 has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
                 has_switch(cmd, L"use-webgpu-adapter")
             ? L"" : gpu_defaults,
-        has_switch(cmd, L"enable-gpu-compositing") || has_switch(cmd, L"disable-gpu-compositing")
-            ? L"" : software_output,
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
@@ -1137,76 +1137,69 @@ BOOL WINAPI cw7_CreateProcessWithTokenW(HANDLE tok,DWORD lfl,LPCWSTR app,LPWSTR 
 void* WINAPI cw7_MapViewOfFile(HANDLE h,DWORD acc,DWORD hi,DWORD lo,ULONG_PTR size);
 void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot);
 
-/* fake-cage tracking: huge v8 sandbox reservations win7 cannot satisfy. try the real
-   reserve; on failure pretend success at a high aligned base without reserving. */
-#define CW7MAXFAKE 8
-static struct { ULONG_PTR base; ULONG_PTR size; } cw7_fakes[CW7MAXFAKE];
-static int cw7_nfake;
-static ULONG_PTR cw7_nextfake=0x1000000000ULL;
-static int cw7_is_fake(ULONG_PTR a){
-    int i;
-    for(i=0;i<cw7_nfake;i++)
-        if(cw7_fakes[i].base==a&&cw7_fakes[i].size)return 1;
-    return 0;
-}
-int WINAPI cw7_VirtualFree(void* base,ULONG_PTR size,DWORD type);
-static void* WINAPI cw7i_VirtualAlloc2(HANDLE proc,void* base,ULONG_PTR size,DWORD type,DWORD prot,void* xp,DWORD xc){
-    (void)xp;(void)xc;
-    ULONG_PTR align=0,lomax=0;
-    if(xp&&xc){
-        unsigned long long* ep=(unsigned long long*)xp;
-        DWORD i;
-        for(i=0;i<xc;i++){
-            unsigned long long t=ep[i*2]&0xff;
-            if(t==1){
-                unsigned long long* ar=(unsigned long long*)ep[i*2+1];
-                if(ar)align=ar[2];
-            }
-        }
-    }
+/* Large-reserve backing: Windows 7 charges very large MEM_RESERVE regions
+   against commit, so PartitionAlloc/V8 cages fail before any page is used.
+   SEC_RESERVE paging-file sections do not carry that upfront charge and still
+   accept MEM_COMMIT in the reserved view. Track the views so VirtualFree can
+   emulate the normal private-memory lifecycle. */
+#define CW7MAXLARGE 32
+#define CW7LARGEMIN 0x20000000ULL
+static struct { ULONG_PTR base; ULONG_PTR size; } cw7_large[CW7MAXLARGE];
+static int cw7_nlarge;
+static volatile LONG cw7_large_lock;
 
-    if(!base&&size>=0x40000000&&(type&0x2000)&&cw7_nfake<CW7MAXFAKE){
-        ULONG_PTR fb=cw7_nextfake;
-        while(fb%size)fb+=0x10000000ULL;
-        cw7_nextfake=fb+size;
-        cw7_fakes[cw7_nfake].base=fb;
-        cw7_fakes[cw7_nfake].size=size;
-        cw7_nfake++;
-        cw7lograw("fakecage",fb,size,0,0);
-        return (void*)fb;
-    }
-    if(align>0x10000&&!base){
-        ULONG_PTR cand=align>0x100000000ULL?align:0x100000000ULL;
-        ULONG_PTR lim=0x7ff00000000ULL;
-        int tries=0;
-        while(cand+size<lim&&tries<64){
-            void* rr=VirtualAlloc((void*)cand,size,type,prot);
-            if(rr){
-                cw7lograw("va2align",cand,size,(ULONG_PTR)align,0);
-                return rr;
-            }
-            cand+=align;
-            tries++;
-        }
-    }
-    type&=~0x00020000u; /* MEM_RESERVE_PLACEHOLDER: win8+ only */
-    type&=~0x00040000u; /* MEM_REPLACE_PLACEHOLDER */
+static void cw7_large_enter(void){
+    while(InterlockedCompareExchange(&cw7_large_lock,1,0))Sleep(0);
+}
+static void cw7_large_leave(void){
+    InterlockedExchange(&cw7_large_lock,0);
+}
+static int cw7_large_find(ULONG_PTR base){
+    int i;
+    for(i=0;i<cw7_nlarge;i++)
+        if(cw7_large[i].base==base&&cw7_large[i].size)return i;
+    return -1;
+}
+static int cw7_large_containing(ULONG_PTR addr){
+    int i;
+    for(i=0;i<cw7_nlarge;i++)
+        if(cw7_large[i].size&&addr>=cw7_large[i].base&&addr<cw7_large[i].base+cw7_large[i].size)return i;
+    return -1;
+}
+static void* cw7_large_reserve(void* base,ULONG_PTR size,DWORD prot){
+    HANDLE section,view;
+    DWORD hi=(DWORD)(size>>32),lo=(DWORD)size;
+    /* Unlike private MEM_RESERVE memory, a section object carries a maximum
+       protection. Chromium commonly reserves NOACCESS and later makes small
+       subranges executable, so the backing object must be executable even
+       when the requested initial protection is not. */
+    DWORD sp=PAGE_EXECUTE_READWRITE;
     void* r;
-    if(!proc||(ULONG_PTR)proc==(ULONG_PTR)-1||(ULONG_PTR)proc==(ULONG_PTR)-2||GetProcessId(proc)==GetCurrentProcessId())
-        r=VirtualAlloc(base,size,type,prot);
-    else r=VirtualAllocEx(proc,base,size,type,prot);
-    if(size>=0x800000)cw7lograw(r?"va2k":"va2f",size,(ULONG_PTR)type,(ULONG_PTR)prot,(ULONG_PTR)GetLastError());
-    if(!r&&!base&&size>=0x40000000&&(type&0x2000)&&cw7_nfake<CW7MAXFAKE){
-        ULONG_PTR fb=cw7_nextfake;
-        cw7_nextfake+=size+0x1000000000ULL;
-        cw7_fakes[cw7_nfake].base=fb;
-        cw7_fakes[cw7_nfake].size=size;
-        cw7_nfake++;
-        cw7lograw("fakecage",fb,size,0,0);
-        return (void*)fb;
+    int slot=-1,i;
+    (void)prot;
+    section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,sp|SEC_RESERVE,hi,lo,NULL);
+    if(!section)return NULL;
+    view=MapViewOfFileEx(section,FILE_MAP_ALL_ACCESS|FILE_MAP_EXECUTE,0,0,size,base);
+    CloseHandle(section);
+    if(!view)return NULL;
+    cw7_large_enter();
+    for(i=0;i<CW7MAXLARGE;i++){
+        if(i>=cw7_nlarge||!cw7_large[i].size){slot=i;break;}
     }
+    if(slot<0){
+        cw7_large_leave();
+        UnmapViewOfFile(view);
+        return NULL;
+    }
+    cw7_large[slot].base=(ULONG_PTR)view;
+    cw7_large[slot].size=size;
+    if(slot>=cw7_nlarge)cw7_nlarge=slot+1;
+    cw7_large_leave();
+    r=view;
+    cw7lograw("secres",(ULONG_PTR)base,size,(ULONG_PTR)r,0);
     return r;
 }
+int WINAPI cw7_VirtualFree(void* base,ULONG_PTR size,DWORD type);
 static void* WINAPI cw7i_MapViewOfFile3(HANDLE mapping,HANDLE proc,void* base,unsigned long long off,ULONG_PTR size,DWORD at,DWORD prot,void* xp,DWORD xc){
     (void)xp;(void)xc;(void)proc;
     DWORD hi=(DWORD)(off>>32),lo=(DWORD)off;
@@ -1300,44 +1293,111 @@ FARPROC WINAPI cw7_GetProcAddress(HMODULE m,LPCSTR name){
     return r;
 }
 
+static BOOL cw7_large_decommit(void* base,ULONG_PTR size){
+    ULONG_PTR pos=(ULONG_PTR)base;
+    ULONG_PTR end=pos+size;
+    BOOL ok=TRUE;
+    while(pos<end){
+        MEMORY_BASIC_INFORMATION mi;
+        ULONG_PTR rs,re,z0,z1;
+        if(!VirtualQuery((void*)pos,&mi,sizeof(mi)))break;
+        rs=(ULONG_PTR)mi.BaseAddress;
+        re=rs+mi.RegionSize;
+        z0=pos;
+        z1=end<re?end:re;
+        if(mi.State==MEM_COMMIT&&z1>z0&&(mi.Protect&0xff)!=PAGE_NOACCESS){
+            DWORD old=0;
+            ULONG_PTR len=z1-z0;
+            if(!VirtualProtect((void*)z0,len,PAGE_READWRITE,&old)){
+                ok=FALSE;
+            }else{
+                /* Win7 cannot decommit individual pages inside a SEC_RESERVE
+                   view, and MEM_RESET makes later direct VirtualProtect calls
+                   fail with ERROR_INVALID_PARAMETER. Preserve correctness
+                   instead: zero the pages and make them inaccessible while
+                   leaving them committed. The commit charge is not reclaimed,
+                   but commit/protect semantics remain usable. */
+                memset((void*)z0,0,len);
+                if(!VirtualProtect((void*)z0,len,PAGE_NOACCESS,&old))ok=FALSE;
+            }
+        }
+        if(re<=pos)break;
+        pos=re;
+    }
+    return ok;
+}
+
 void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
     void* r;
     ULONG_PTR origbase=(ULONG_PTR)base;
-    /* exact-base requests pass through first */
+    int pure_reserve=(type&MEM_RESERVE)&&!(type&MEM_COMMIT);
+    int large=cw7_on_win7()&&pure_reserve&&size>=CW7LARGEMIN;
+    if(large){
+        r=cw7_large_reserve(base,size,prot);
+        if(r)return r;
+    }
+
+    type&=~0x00020000u; /* MEM_RESERVE_PLACEHOLDER: win8+ only */
+    type&=~0x00040000u; /* MEM_REPLACE_PLACEHOLDER */
     r=VirtualAlloc(base,size,type,prot);
     if(r){
         if(size>=0x10000)cw7lograw("vay",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
         return r;
     }
-    /* failed: for big noaccess reserves (v8 tables/sandbox), the alignment dance
-       can never converge on win7 bottom-up allocation. satisfy them at self-aligned
-       high candidates instead. */
-    if(size>=0x4000000&&(type&0x2000)){
-        /* win10 callers probe random base hints across the 128TB VA space; win7
-           user VA ends at 8TB so exact-base always fails. scan every aligned
-           candidate across the full win7 range. chrome.exe's partition bootstrap
-           (32GB/16GB reserves) dies with int3 when this fails. */
+
+    /* Pages inside SEC_RESERVE views stay committed after emulated decommit;
+       MEM_COMMIT can therefore fail with ERROR_INVALID_ADDRESS on Win7. In
+       that case changing protection is sufficient: the pages already exist. */
+    if(cw7_on_win7()&&(type&MEM_COMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
+        DWORD old=0;
+        if(VirtualProtect(base,size,prot,&old)){
+            cw7lograw("vcommit",(ULONG_PTR)base,size,(ULONG_PTR)prot,0);
+            return base;
+        }
+    }
+
+    if(large){
+        /* Win10 callers probe random hints across the 128TB VA space; Win7
+           only exposes 8TB. Scan aligned candidates using section-backed
+           reservations instead of failing the partition/v8 bootstrap. */
         ULONG_PTR al=size;
-        while(al&(al-1))al+=al&(~al+1);
+        if(al&(al-1))al=0x100000000ULL;
         if(al<0x100000000ULL)al=0x100000000ULL;
         ULONG_PTR cand=al;
         while(cand+size<=0x7ff00000000ULL){
-            r=VirtualAlloc((void*)cand,size,type,prot);
-            if(r){cw7lograw("vaal",origbase?origbase:cand,size,(ULONG_PTR)r,0);return r;}
+            r=cw7_large_reserve((void*)cand,size,prot);
+            if(r){cw7lograw("secal",origbase?origbase:cand,size,(ULONG_PTR)r,0);return r;}
             cand+=al;
         }
-        cw7lograw("vafscan",origbase,size,al,0);
+        cw7lograw("secfail",origbase,size,al,(ULONG_PTR)GetLastError());
     }
     if(size>=0x10000)cw7lograw("vaf",origbase,size,0,(ULONG_PTR)GetLastError());
     return 0;
 }
 
 int WINAPI cw7_VirtualFree(void* base,ULONG_PTR size,DWORD type){
-    if((type&0x8000)&&size==0&&cw7_is_fake((ULONG_PTR)base)){
-        int i;
-        for(i=0;i<cw7_nfake;i++)if(cw7_fakes[i].base==(ULONG_PTR)base)cw7_fakes[i].size=0;
-        cw7lograw("fakefree",(ULONG_PTR)base,0,0,0);
-        return 1;
+    if(cw7_on_win7()){
+        if((type&MEM_RELEASE)&&size==0){
+            int idx;
+            cw7_large_enter();
+            idx=cw7_large_find((ULONG_PTR)base);
+            cw7_large_leave();
+            if(idx>=0){
+                BOOL r=UnmapViewOfFile(base);
+                if(r){
+                    cw7_large_enter();
+                    if(idx<cw7_nlarge&&cw7_large[idx].base==(ULONG_PTR)base)cw7_large[idx].size=0;
+                    cw7_large_leave();
+                }
+                cw7lograw("secfree",(ULONG_PTR)base,(ULONG_PTR)r,(ULONG_PTR)GetLastError(),0);
+                return r;
+            }
+        }
+        if((type&MEM_DECOMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
+            BOOL r=cw7_large_decommit(base,size);
+            cw7lograw("secdec",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
+            return r;
+        }
     }
     return VirtualFree(base,size,type);
 }

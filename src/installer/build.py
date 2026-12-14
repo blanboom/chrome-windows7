@@ -89,12 +89,15 @@ def stage(work, offline):
     (version / "os_update_handler.exe").unlink(missing_ok=True)
     patch_pe = runpy.run_path(str(ROOT / "src/cw7/patch-pe-version.py"))["patch_pe"]
     patch_imports = runpy.run_path(str(ROOT / "src/cw7/patch-module-names.py"))["patch"]
+    patch_elevator = runpy.run_path(str(ROOT / "src/cw7/patch-elevation-service.py"))["patch"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
         if file.name in {"chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
-                          "optimization_guide_internal.dll"}:
+                          "optimization_guide_internal.dll", "elevation_service.exe"}:
             patch_imports(str(file))
+        if file.name == "elevation_service.exe":
+            patch_elevator(str(file))
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
