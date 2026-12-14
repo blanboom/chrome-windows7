@@ -128,6 +128,12 @@ def stage(work, offline):
                         *inputs,
                         "-lkernel32", "-lbcrypt", "-lws2_32", "-Wl,-e,DllMainCRTStartup",
                         "-o", name], cwd=work, check=True)
+    # DirectWrite COM wrapper (C++) built with mingw g++, not zig.
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-std=c99",
+                    str(cw7 / "w7dw.c"), str(cw7 / "w7dw.def"), "-ldwrite",
+                    "-o", "w7dw.dll"], cwd=work, check=True)
+    shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
+    shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
         for pattern in ("api-ms-*.dll", "w7*.dll"):
             for file in proxies.glob(pattern):
