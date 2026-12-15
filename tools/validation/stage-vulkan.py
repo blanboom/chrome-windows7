@@ -29,6 +29,9 @@ def stage(driver, output, guest_dir):
     proxies = Path(__file__).resolve().parents[2] / "artifacts/proxies"
     for name in ("api-ms-win-core-synch-l1-2-0.dll", "bcryptprimitives.dll"):
         shutil.copyfile(proxies / name, output / name)
+    # patch_win7_icd.py redirects bcryptprimitives.dll imports to w7bcryptprimitiv.dll;
+    # the same shim binary must therefore also be staged under that name.
+    shutil.copyfile(proxies / "bcryptprimitives.dll", output / "w7bcryptprimitiv.dll")
     manifest = {
         "file_format_version": "1.0.0",
         "ICD": {"library_path": (guest_dir / destination.name).as_posix(), "api_version": "1.3.0"},
