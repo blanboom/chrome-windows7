@@ -1,0 +1,403 @@
+From f7e7f6de438d0a0768f8b8322cebd3f274a8bf63 Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Sun, 13 Dec 2026 21:40:05 +0000
+Subject: [PATCH 2/4] Fix descriptor lifetime and wire ordering
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/client.rs            | 29 ++++++---
+ crates/icd/src/dispatch/pipeline.rs | 72 +++++++++++++++++----
+ crates/server/src/session.rs        | 98 ++++++++++++++++++++++++++++-
+ crates/wire/src/types.rs            |  9 +++
+ 4 files changed, 186 insertions(+), 22 deletions(-)
+
+diff --git a/crates/icd/src/client.rs b/crates/icd/src/client.rs
+index 7c1a4f4..04da050 100644
+--- a/crates/icd/src/client.rs
++++ b/crates/icd/src/client.rs
+@@ -350,6 +350,10 @@ pub struct Client {
+     timeline_values: Mutex<HashMap<u64, u64>>,
+     timeline_changed: Condvar,
+     pending_destructions: Mutex<Vec<Request>>,
++    // Serializes each flush-plus-reply sequence on the wire. Taking the pending
++    // queue lock is not enough: without this, one thread can drain creations
++    // while another thread's command batch reaches the server first.
++    send_order: Mutex<()>,
+ }
+ 
+ impl Client {
+@@ -368,6 +372,7 @@ impl Client {
+             timeline_values: Mutex::new(HashMap::new()),
+             timeline_changed: Condvar::new(),
+             pending_destructions: Mutex::new(Vec::new()),
++            send_order: Mutex::new(()),
+         })
+     }
+ 
+@@ -506,21 +511,20 @@ impl Client {
+             | Request::CreateImageView { .. }
+             | Request::UpdateDescriptorSets { .. }
+             // Client-assigned ids; replies carry nothing but success/error. Deferring
+-            // removes one Wi-Fi round trip each (Blender issues hundreds per frame).
++            // removes one round trip each while preserving wire order through send_order.
++            // AllocateDescriptorSets stays synchronous because DXVK needs its real
++            // ERROR_OUT_OF_POOL_MEMORY result to rotate descriptor pools.
+             | Request::CreateShaderModule { .. }
+             | Request::CreatePipelineLayout { .. }
+-            | Request::AllocateDescriptorSets { .. }
+             | Request::CreateRenderPass { .. }
+-            // Client-assigned pipeline ids; the reply is only logged. Blender
+-            // compiles pipelines lazily, ~15-50 per frame while warming up.
+             | Request::CreateGraphicsPipelines { .. }
+             // Replies ignored (client computes the image index / uses own ids); the
+             // server still executes them in order before the next synchronous call.
+             | Request::AcquireNextImage { .. }
+-            | Request::BindImageMemory { .. }
+             | Request::ResetFences { .. }
+             | Request::CreateDescriptorPool { .. }
+-            | Request::CommandBatch { .. } => true,
++            | Request::FreeDescriptorSets { .. }
++            | Request::ResetDescriptorPool { .. } => true,
+             // Same opt-in as CreateBuffer: deferring hides creation failures.
+             Request::CreateBuffer { .. } | Request::CreateImage { .. } => {
+                 static BATCH_CREATE: std::sync::atomic::AtomicBool =
+@@ -560,7 +564,7 @@ impl Client {
+         )
+     }
+ 
+-    pub fn flush_deferred_commands(&self) -> Result<(), ProtocolError> {
++    fn flush_deferred_commands_inner(&self) -> Result<(), ProtocolError> {
+         let batch = {
+             let mut guard = self.pending_destructions.lock().unwrap();
+             if guard.is_empty() {
+@@ -583,6 +587,11 @@ impl Client {
+         Ok(())
+     }
+ 
++    pub fn flush_deferred_commands(&self) -> Result<(), ProtocolError> {
++        let _order = self.send_order.lock().unwrap();
++        self.flush_deferred_commands_inner()
++    }
++
+     #[inline]
+     pub fn flush_destructions(&self) -> Result<(), ProtocolError> {
+         self.flush_deferred_commands()
+@@ -623,6 +632,7 @@ impl Client {
+                 other => flat.push(other),
+             }
+         }
++        let _order = self.send_order.lock().unwrap();
+         for chunk in flat.chunks(512) {
+             let _ = self.transport.roundtrip(&Request::CommandBatch {
+                 commands: chunk.to_vec(),
+@@ -645,6 +655,7 @@ impl Client {
+                         other => flat.push(other),
+                     }
+                 }
++                let _order = self.send_order.lock().unwrap();
+                 for chunk in flat.chunks(512) {
+                     let _ = self.transport.roundtrip(&Request::CommandBatch {
+                         commands: chunk.to_vec(),
+@@ -654,6 +665,8 @@ impl Client {
+             return Ok(Response::Success);
+         }
+ 
++        let _order_guard = self.send_order.lock().unwrap();
++
+         // Any request that waits for a reply may depend on deferred creations
+         // (e.g. buffer memory requirements after a deferred CreateBuffer), so drain
+         // the deferred queue first to preserve submission order.
+@@ -682,7 +695,7 @@ impl Client {
+                 return self.transport.roundtrip(&Request::CommandBatch { commands: last });
+             }
+         }
+-        let _ = self.flush_deferred_commands();
++        self.flush_deferred_commands_inner()?;
+ 
+         static REQUEST_COUNT: AtomicU64 = AtomicU64::new(0);
+         let count = REQUEST_COUNT.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/icd/src/dispatch/pipeline.rs b/crates/icd/src/dispatch/pipeline.rs
+index a840044..fd0d4bc 100644
+--- a/crates/icd/src/dispatch/pipeline.rs
++++ b/crates/icd/src/dispatch/pipeline.rs
+@@ -334,30 +334,80 @@ pub unsafe extern "system" fn vkAllocateDescriptorSets(
+         set_ids,
+     };
+ 
+-    if let Err(e) = dev.client.send_request(req) {
+-        tracing::error!("AllocateDescriptorSets request failed: {}", e);
+-        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    match dev.client.send_request(req) {
++        Ok(Response::Success) => ash::vk::Result::SUCCESS,
++        Ok(Response::Error { code, message }) => {
++            tracing::error!("AllocateDescriptorSets server error ({}): {}", code, message);
++            ash::vk::Result::from_raw(code)
++        }
++        Ok(other) => {
++            tracing::error!("AllocateDescriptorSets unexpected response: {:?}", other);
++            ash::vk::Result::ERROR_INITIALIZATION_FAILED
++        }
++        Err(e) => {
++            tracing::error!("AllocateDescriptorSets request failed: {}", e);
++            ash::vk::Result::ERROR_INITIALIZATION_FAILED
++        }
+     }
+-
+-    ash::vk::Result::SUCCESS
+ }
+ 
+ #[no_mangle]
+ pub unsafe extern "system" fn vkFreeDescriptorSets(
+-    _device: ash::vk::Device,
+-    _descriptor_pool: ash::vk::DescriptorPool,
+-    _descriptor_set_count: u32,
+-    _p_descriptor_sets: *const ash::vk::DescriptorSet,
++    device: ash::vk::Device,
++    descriptor_pool: ash::vk::DescriptorPool,
++    descriptor_set_count: u32,
++    p_descriptor_sets: *const ash::vk::DescriptorSet,
+ ) -> ash::vk::Result {
++    if device.is_null() || descriptor_pool.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    if descriptor_set_count == 0 {
++        return ash::vk::Result::SUCCESS;
++    }
++    if p_descriptor_sets.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++
++    // SAFETY: device is a valid handle created by vkCreateDevice
++    let dev = DeviceDispatchable::from_vk(device);
++    let mut set_ids = Vec::with_capacity(descriptor_set_count as usize);
++    for i in 0..descriptor_set_count as usize {
++        let set = *p_descriptor_sets.add(i);
++        if !set.is_null() {
++            set_ids.push(set.as_raw());
++        }
++    }
++
++    let req = Request::FreeDescriptorSets {
++        pool_id: descriptor_pool.as_raw(),
++        set_ids,
++    };
++    if let Err(e) = dev.client.send_request(req) {
++        tracing::error!("FreeDescriptorSets request failed: {}", e);
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
+     ash::vk::Result::SUCCESS
+ }
+ 
+ #[no_mangle]
+ pub unsafe extern "system" fn vkResetDescriptorPool(
+-    _device: ash::vk::Device,
+-    _descriptor_pool: ash::vk::DescriptorPool,
++    device: ash::vk::Device,
++    descriptor_pool: ash::vk::DescriptorPool,
+     _flags: ash::vk::DescriptorPoolResetFlags,
+ ) -> ash::vk::Result {
++    if device.is_null() || descriptor_pool.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++
++    // SAFETY: device is a valid handle created by vkCreateDevice
++    let dev = DeviceDispatchable::from_vk(device);
++    let req = Request::ResetDescriptorPool {
++        pool_id: descriptor_pool.as_raw(),
++    };
++    if let Err(e) = dev.client.send_request(req) {
++        tracing::error!("ResetDescriptorPool request failed: {}", e);
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
+     ash::vk::Result::SUCCESS
+ }
+ 
+diff --git a/crates/server/src/session.rs b/crates/server/src/session.rs
+index d8fcf96..596101c 100644
+--- a/crates/server/src/session.rs
++++ b/crates/server/src/session.rs
+@@ -137,6 +137,7 @@ pub struct VulkanSession {
+     pipelines: HashMap<u64, vk::Pipeline>,
+     descriptor_pools: HashMap<u64, vk::DescriptorPool>,
+     descriptor_sets: HashMap<u64, vk::DescriptorSet>,
++    descriptor_set_pools: HashMap<u64, u64>,
+     command_pools: HashMap<u64, vk::CommandPool>,
+     command_buffers: HashMap<u64, vk::CommandBuffer>,
+     fences: HashMap<u64, vk::Fence>,
+@@ -193,6 +194,7 @@ impl VulkanSession {
+             pipelines: HashMap::new(),
+             descriptor_pools: HashMap::new(),
+             descriptor_sets: HashMap::new(),
++            descriptor_set_pools: HashMap::new(),
+             command_pools: HashMap::new(),
+             command_buffers: HashMap::new(),
+             fences: HashMap::new(),
+@@ -1042,6 +1044,10 @@ impl VulkanSession {
+                 layout_ids,
+                 set_ids,
+             } => {
++                tracing::info!(
++                    "AllocateDescriptorSets: pool={} layouts={:?} sets={:?}",
++                    pool_id, layout_ids, set_ids
++                );
+                 let dev = self.device()?;
+                 let pool = self
+                     .descriptor_pools
+@@ -1058,10 +1064,64 @@ impl VulkanSession {
+                 let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                     .descriptor_pool(*pool)
+                     .set_layouts(&layouts);
+-                // Safety: descriptor pool and layouts are valid.
+-                let sets = unsafe { dev.allocate_descriptor_sets(&alloc_info)? };
++                // Safety: descriptor pool and layouts are valid. Preserve the
++                // Vulkan error code: DXVK uses ERROR_OUT_OF_POOL_MEMORY as its
++                // signal to rotate to a fresh descriptor pool.
++                let sets = match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
++                    Ok(sets) => sets,
++                    Err(e) => {
++                        return Ok(Response::Error {
++                            code: e.as_raw(),
++                            message: format!("{:?}", e),
++                        });
++                    }
++                };
+                 for (sid, set) in set_ids.into_iter().zip(sets) {
+                     self.descriptor_sets.insert(sid, set);
++                    self.descriptor_set_pools.insert(sid, pool_id);
++                }
++                Ok(Response::Success)
++            }
++            Request::FreeDescriptorSets { pool_id, set_ids } => {
++                tracing::info!("FreeDescriptorSets: pool={} sets={:?}", pool_id, set_ids);
++                let dev = self.device()?;
++                let pool = *self
++                    .descriptor_pools
++                    .get(&pool_id)
++                    .ok_or_else(|| anyhow!("Descriptor pool {} not found", pool_id))?;
++                let mut sets = Vec::with_capacity(set_ids.len());
++                for sid in &set_ids {
++                    let set = *self
++                        .descriptor_sets
++                        .get(sid)
++                        .ok_or_else(|| anyhow!("Descriptor set {} not found", sid))?;
++                    sets.push(set);
++                }
++                // Safety: all sets belong to this live pool and have not been freed.
++                unsafe { dev.free_descriptor_sets(pool, &sets)? };
++                for sid in set_ids {
++                    self.descriptor_sets.remove(&sid);
++                    self.descriptor_set_pools.remove(&sid);
++                }
++                Ok(Response::Success)
++            }
++            Request::ResetDescriptorPool { pool_id } => {
++                tracing::info!("ResetDescriptorPool: pool={}", pool_id);
++                let dev = self.device()?;
++                let pool = *self
++                    .descriptor_pools
++                    .get(&pool_id)
++                    .ok_or_else(|| anyhow!("Descriptor pool {} not found", pool_id))?;
++                // Safety: the pool is live; resetting invalidates every set allocated from it.
++                unsafe { dev.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())? };
++                let removed: Vec<u64> = self
++                    .descriptor_set_pools
++                    .iter()
++                    .filter_map(|(sid, pid)| (*pid == pool_id).then_some(*sid))
++                    .collect();
++                for sid in removed {
++                    self.descriptor_set_pools.remove(&sid);
++                    self.descriptor_sets.remove(&sid);
+                 }
+                 Ok(Response::Success)
+             }
+@@ -1778,10 +1838,20 @@ impl VulkanSession {
+                                 unsafe {
+                                     dev.destroy_descriptor_pool(p, None);
+                                 }
++                                let removed: Vec<u64> = self
++                                    .descriptor_set_pools
++                                    .iter()
++                                    .filter_map(|(sid, pid)| (*pid == handle_id).then_some(*sid))
++                                    .collect();
++                                for sid in removed {
++                                    self.descriptor_set_pools.remove(&sid);
++                                    self.descriptor_sets.remove(&sid);
++                                }
+                             }
+                         }
+                         ResourceType::DescriptorSet => {
+                             self.descriptor_sets.remove(&handle_id);
++                            self.descriptor_set_pools.remove(&handle_id);
+                         }
+                         ResourceType::CommandPool => {
+                             if let Some(p) = self.command_pools.remove(&handle_id) {
+@@ -3420,6 +3490,7 @@ pub struct MockSession {
+     pipelines: HashSet<u64>,
+     descriptor_pools: HashSet<u64>,
+     descriptor_sets: HashSet<u64>,
++    descriptor_set_pools: HashMap<u64, u64>,
+     command_pools: HashSet<u64>,
+     command_buffers: HashSet<u64>,
+     fences: HashMap<u64, bool>,
+@@ -3444,6 +3515,7 @@ impl MockSession {
+             pipelines: HashSet::new(),
+             descriptor_pools: HashSet::new(),
+             descriptor_sets: HashSet::new(),
++            descriptor_set_pools: HashMap::new(),
+             command_pools: HashSet::new(),
+             command_buffers: HashSet::new(),
+             fences: HashMap::new(),
+@@ -3536,9 +3608,29 @@ impl MockSession {
+                 self.descriptor_pools.insert(pool_id);
+                 Response::Success
+             }
+-            Request::AllocateDescriptorSets { set_ids, .. } => {
++            Request::AllocateDescriptorSets { pool_id, set_ids, .. } => {
+                 for sid in set_ids {
+                     self.descriptor_sets.insert(sid);
++                    self.descriptor_set_pools.insert(sid, pool_id);
++                }
++                Response::Success
++            }
++            Request::FreeDescriptorSets { set_ids, .. } => {
++                for sid in set_ids {
++                    self.descriptor_sets.remove(&sid);
++                    self.descriptor_set_pools.remove(&sid);
++                }
++                Response::Success
++            }
++            Request::ResetDescriptorPool { pool_id } => {
++                let removed: Vec<u64> = self
++                    .descriptor_set_pools
++                    .iter()
++                    .filter_map(|(sid, pid)| (*pid == pool_id).then_some(*sid))
++                    .collect();
++                for sid in removed {
++                    self.descriptor_set_pools.remove(&sid);
++                    self.descriptor_sets.remove(&sid);
+                 }
+                 Response::Success
+             }
+diff --git a/crates/wire/src/types.rs b/crates/wire/src/types.rs
+index c3d7c84..f845022 100644
+--- a/crates/wire/src/types.rs
++++ b/crates/wire/src/types.rs
+@@ -2626,6 +2626,15 @@ pub enum Request {
+         /// Client understands `Response::QueuePresentDelta`.
+         frame_delta: bool,
+     },
++    /// vkFreeDescriptorSets. Appended last to keep earlier variant indices stable.
++    FreeDescriptorSets {
++        pool_id: u64,
++        set_ids: Vec<u64>,
++    },
++    /// vkResetDescriptorPool. Appended last to keep earlier variant indices stable.
++    ResetDescriptorPool {
++        pool_id: u64,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+-- 
+2.34.1
+
