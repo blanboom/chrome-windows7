@@ -16,6 +16,7 @@ PROXY = {
     b'uiautomationcore.dll': b'w7uia.dll',
     b'bcryptprimitives.dll': b'w7bp.dll',
     b'ncrypt.dll': b'w7nc.dll',
+    b'dwrite.dll': b'w7dw.dll',
 }
 
 def patch(path):
