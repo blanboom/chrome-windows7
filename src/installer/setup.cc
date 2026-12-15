@@ -345,6 +345,38 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     for (auto dest : {stage, stage + L"\\" + kVersion})
         Check(CopyFileW((wstring(system) + L"\\version.dll").c_str(),
                         (dest + L"\\verorig.dll").c_str(), TRUE));
+    // Delay-loaded shim DLLs (w7bp.dll for ProcessPrng, the api-ms-win-core
+    // apiset implementations) are resolved by name long after renderer sandbox
+    // lockdown. Sandboxed renderers cannot open new files under the install
+    // tree at that point, so the lookup fails with ERROR_MOD_NOT_FOUND and the
+    // delay-load failure hook crashes the tab (int3 in HandleDelayLoadFailure-
+    // Common). System32 stays readable inside the sandbox, so mirror every
+    // runtime shim there. version.dll is deliberately excluded: placing it in
+    // System32 would hijack version.dll resolution system-wide.
+    const wstring vdir = stage + L"\\" + kVersion;
+    for (auto pattern : {L"w7*.dll", L"api-ms-*.dll"}) {
+        WIN32_FIND_DATAW found;
+        HANDLE scan = FindFirstFileW((vdir + L"\\" + pattern).c_str(), &found);
+        if (scan == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                CopyFileW((vdir + L"\\" + found.cFileName).c_str(),
+                          (wstring(system) + L"\\" + found.cFileName).c_str(), FALSE);
+                Check(PathFileExistsW((wstring(system) + L"\\" + found.cFileName).c_str()));
+            }
+        } while (FindNextFileW(scan, &found));
+        FindClose(scan);
+    }
+    // dcomp.dll/d3d12.dll are likewise delay-loaded and absent on stock Win7;
+    // their names match no shim pattern, so mirror them explicitly.
+    for (auto name : {L"dcomp.dll", L"d3d12.dll"}) {
+        if (PathFileExistsW((vdir + L"\" + name).c_str())) {
+            CopyFileW((vdir + L"\" + name).c_str(),
+                      (wstring(system) + L"\" + name).c_str(), FALSE);
+            Check(PathFileExistsW((wstring(system) + L"\" + name).c_str()));
+        }
+    }
     MakeDir(stage + L"\\Installer");
     Check(CopyFileW(Self().c_str(), (stage + L"\\Installer\\setup.exe").c_str(), TRUE));
 }
