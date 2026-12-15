@@ -1254,7 +1254,8 @@ void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
         return r;
     }
 
-    cw7lograw("vaf",(ULONG_PTR)base,size,((ULONG_PTR)type<<32)|prot,(ULONG_PTR)GetLastError());
+    cw7lograw("vaf",(ULONG_PTR)base,size,(ULONG_PTR)type,(ULONG_PTR)GetLastError());
+    cw7lograw("vafp",(ULONG_PTR)prot,0,0,0);
     return 0;
 }
 
