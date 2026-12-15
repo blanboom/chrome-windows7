@@ -1232,13 +1232,13 @@ static BOOL cw7_large_decommit(void* base,ULONG_PTR size){
 
 void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
     void* r;
-    ULONG_PTR origbase=(ULONG_PTR)base;
-    int pure_reserve=(type&MEM_RESERVE)&&!(type&MEM_COMMIT);
-    int large=cw7_on_win7()&&pure_reserve&&size>=CW7LARGEMIN;
-    if(large){
-        r=cw7_large_reserve(base,size,prot);
-        if(r)return r;
-    }
+    /* Empirically verified on Win7 (sectest2/3): native VirtualAlloc handles
+       MEM_RESERVE of 512MB-4TB including high-address and exact-base requests,
+       with correct commit accounting and zero-filled recommit. The old
+       SEC_RESERVE section emulation was unnecessary and harmful: emulated
+       decommit never released commit charge and skipped zeroing NOACCESS-but-
+       committed pages, both memory exhaustion and stale-content corruption.
+       Pass everything through to the real implementation. */
 
     type&=~0x00020000u; /* MEM_RESERVE_PLACEHOLDER: win8+ only */
     type&=~0x00040000u; /* MEM_REPLACE_PLACEHOLDER */
@@ -1248,60 +1248,11 @@ void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
         return r;
     }
 
-    /* Pages inside SEC_RESERVE views stay committed after emulated decommit;
-       MEM_COMMIT can therefore fail with ERROR_INVALID_ADDRESS on Win7. In
-       that case changing protection is sufficient: the pages already exist. */
-    if(cw7_on_win7()&&(type&MEM_COMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
-        DWORD old=0;
-        if(VirtualProtect(base,size,prot,&old)){
-            cw7lograw("vcommit",(ULONG_PTR)base,size,(ULONG_PTR)prot,0);
-            return base;
-        }
-    }
-
-    if(large){
-        /* Win10 callers probe random hints across the 128TB VA space; Win7
-           only exposes 8TB. Scan aligned candidates using section-backed
-           reservations instead of failing the partition/v8 bootstrap. */
-        ULONG_PTR al=size;
-        if(al&(al-1))al=0x100000000ULL;
-        if(al<0x100000000ULL)al=0x100000000ULL;
-        ULONG_PTR cand=al;
-        while(cand+size<=0x7ff00000000ULL){
-            r=cw7_large_reserve((void*)cand,size,prot);
-            if(r){cw7lograw("secal",origbase?origbase:cand,size,(ULONG_PTR)r,0);return r;}
-            cand+=al;
-        }
-        cw7lograw("secfail",origbase,size,al,(ULONG_PTR)GetLastError());
-    }
-    if(size>=0x10000)cw7lograw("vaf",origbase,size,0,(ULONG_PTR)GetLastError());
+    if(size>=0x10000)cw7lograw("vaf",(ULONG_PTR)base,size,0,(ULONG_PTR)GetLastError());
     return 0;
 }
 
 int WINAPI cw7_VirtualFree(void* base,ULONG_PTR size,DWORD type){
-    if(cw7_on_win7()){
-        if((type&MEM_RELEASE)&&size==0){
-            int idx;
-            cw7_large_enter();
-            idx=cw7_large_find((ULONG_PTR)base);
-            cw7_large_leave();
-            if(idx>=0){
-                BOOL r=UnmapViewOfFile(base);
-                if(r){
-                    cw7_large_enter();
-                    if(idx<cw7_nlarge&&cw7_large[idx].base==(ULONG_PTR)base)cw7_large[idx].size=0;
-                    cw7_large_leave();
-                }
-                cw7lograw("secfree",(ULONG_PTR)base,(ULONG_PTR)r,(ULONG_PTR)GetLastError(),0);
-                return r;
-            }
-        }
-        if((type&MEM_DECOMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
-            BOOL r=cw7_large_decommit(base,size);
-            cw7lograw("secdec",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
-            return r;
-        }
-    }
     return VirtualFree(base,size,type);
 }
 
