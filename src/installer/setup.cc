@@ -371,10 +371,10 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     // dcomp.dll/d3d12.dll are likewise delay-loaded and absent on stock Win7;
     // their names match no shim pattern, so mirror them explicitly.
     for (auto name : {L"dcomp.dll", L"d3d12.dll"}) {
-        if (PathFileExistsW((vdir + L"\" + name).c_str())) {
-            CopyFileW((vdir + L"\" + name).c_str(),
-                      (wstring(system) + L"\" + name).c_str(), FALSE);
-            Check(PathFileExistsW((wstring(system) + L"\" + name).c_str()));
+        if (PathFileExistsW((vdir + L"\\" + name).c_str())) {
+            CopyFileW((vdir + L"\\" + name).c_str(),
+                      (wstring(system) + L"\\" + name).c_str(), FALSE);
+            Check(PathFileExistsW((wstring(system) + L"\\" + name).c_str()));
         }
     }
     MakeDir(stage + L"\\Installer");
