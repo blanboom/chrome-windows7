@@ -212,8 +212,9 @@ typedef struct _CW7_PPAL {
 
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err);
 static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
+    DWORD e_=GetLastError();
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[200];int n=0;const char* hh="0123456789abcdef";
     for(const char* p=tag;*p&&n<40;p++)buf[n++]=*p;
@@ -224,6 +225,7 @@ static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 
 /* custom self-consistent attribute list implementation; native win7 layout is
@@ -450,8 +452,9 @@ typedef BOOL (WINAPI *UPDPAL_T)(PVOID,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T
 typedef VOID (WINAPI *DELPAL_T)(PVOID);
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,PVOID,PVOID,BOOL,DWORD,PVOID,LPCWSTR,PVOID,PVOID);
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err){
+    DWORD e_=GetLastError();
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[600];int n=0;
     const char* hh="0123456789abcdef";
@@ -469,6 +472,7 @@ static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWO
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 /* handle tolerance fixes: win7 kernel rejects HANDLE_FLAG_PROTECT_FROM_CLOSE(0x2)
    and is strict about invalid closes where chrome expects win10 leniency */
@@ -719,8 +723,9 @@ HANDLE WINAPI cw7_CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWOR
 
 static DWORD cw7tick0;
 static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_PTR d2){
+    DWORD e_=GetLastError();
     HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[176];int n=0;
     const char*hh="0123456789abcdef";
@@ -752,6 +757,7 @@ static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 BOOL WINAPI cw7_DuplicateHandle(HANDLE sp,HANDLE sh,HANDLE tp,HANDLE*th,DWORD acc,BOOL inh,DWORD opt){
     return DuplicateHandle(sp,sh,tp,th,acc,inh,opt);
@@ -1244,11 +1250,11 @@ void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
     type&=~0x00040000u; /* MEM_REPLACE_PLACEHOLDER */
     r=VirtualAlloc(base,size,type,prot);
     if(r){
-        if(size>=0x10000)cw7lograw("vay",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
+        if(size>=0x1000000)cw7lograw("vay",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)type);
         return r;
     }
 
-    if(size>=0x10000)cw7lograw("vaf",(ULONG_PTR)base,size,0,(ULONG_PTR)GetLastError());
+    cw7lograw("vaf",(ULONG_PTR)base,size,((ULONG_PTR)type<<32)|prot,(ULONG_PTR)GetLastError());
     return 0;
 }
 
