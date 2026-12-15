@@ -15,7 +15,15 @@ import subprocess
 import tempfile
 from urllib.request import urlopen
 
-import win32api
+import sys
+
+if sys.platform == "win32":
+    import win32api
+
+ON_WINDOWS = sys.platform == "win32"
+# w64devkit on Windows vs distro mingw on Linux.
+CXX = "g++" if ON_WINDOWS else "x86_64-w64-mingw32-g++"
+WINDRES = "windres" if ON_WINDOWS else "x86_64-w64-mingw32-windres"
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -106,7 +114,7 @@ def stage(work, offline):
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
-    subprocess.run(["g++", "-std=c++20", "-static", "-Os", "-s", "-municode", "-mwindows",
+    subprocess.run([CXX, "-std=c++20", "-static", "-Os", "-s", "-municode", "-mwindows",
                     f'-DCHROME_VERSION=L"{VERSION}"', HERE / "pwa_launcher.cc",
                     "-o", version / "chrome_pwa_launcher.exe", "-ladvapi32"], check=True)
 
@@ -134,7 +142,7 @@ def stage(work, offline):
                         "-lkernel32", "-lbcrypt", "-lws2_32", "-Wl,-e,DllMainCRTStartup",
                         "-o", name], cwd=work, check=True)
     # DirectWrite COM wrapper (C++) built with mingw g++, not zig.
-    subprocess.run(["x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-std=c99",
+    subprocess.run(["x86_64-w64-mingw32-gcc" if not ON_WINDOWS else "x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-std=c99",
                     str(cw7 / "w7dw.c"), str(cw7 / "w7dw.def"), "-ldwrite",
                     "-o", "w7dw.dll"], cwd=work, check=True)
     shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
@@ -171,9 +179,24 @@ def cabinet(work, app):
             raise ValueError(f"Unexpected installer component {file.name}")
         commands.append(f'"{file}" "{file.relative_to(app)}"')
         count += 1
-    (work / "package.ddf").write_text("\n".join(commands) + "\n", encoding="mbcs")
-    with (work / "makecab.log").open("w") as log:
-        subprocess.run(["makecab", "/f", "package.ddf"], cwd=work, check=True, stdout=log)
+    if ON_WINDOWS:
+        (work / "package.ddf").write_text("\n".join(commands) + "\n", encoding="mbcs")
+        with (work / "makecab.log").open("w") as log:
+            subprocess.run(["makecab", "/f", "package.ddf"], cwd=work, check=True, stdout=log)
+    else:
+        # makecab is Windows-only; cabarchive writes spec-compliant MSZIP
+        # cabinets (roundtrip-verified byte-exact through 7z/cabextract).
+        import cabarchive
+        arc = cabarchive.CabArchive()
+        for line in commands:
+            if not line.startswith('"'):
+                continue
+            srcpath, arcname = line.strip().split('" "')
+            srcpath = srcpath.strip('"')
+            arcname = arcname.strip('"').replace("/", "\\")
+            arc[arcname] = cabarchive.CabFile(Path(srcpath).read_bytes())
+        (work / "package").mkdir(exist_ok=True)
+        (work / "package/chrome.cab").write_bytes(arc.save(compress=True))
     return count
 
 
@@ -186,10 +209,36 @@ def compile_installer(work, version, count, license_text, output):
         f"constexpr BYTE kCabSha256[] = {{{digest}}};\n"
     )
     (work / "setup.rc").write_text('1 24 "setup.manifest"\n')
-    subprocess.run(["windres", "setup.rc", "-O", "coff", "-o", "manifest.o"],
+    subprocess.run([WINDRES, "setup.rc", "-O", "coff", "-o", "manifest.o"],
                    cwd=work, check=True)
-    common = ["g++", "-std=c++20", "-static", "-Os", "-s", "-DUNICODE", "-D_UNICODE",
-              "-DNOMINMAX", "-I.", "-mwindows", "manifest.o"]
+    incs = ["-I."]
+    if not ON_WINDOWS:
+        # mingw headers are lowercase on disk; chromium sources include them
+        # with Windows casing (NTSecAPI.h, ShlObj.h, ...). Windows w64devkit
+        # never notices because its filesystem is case-insensitive. Overlay
+        # exact-case symlinks for every capitalized include the sources use.
+        overlay = work / "wininc"
+        overlay.mkdir(exist_ok=True)
+        sysroot = Path(subprocess.check_output(
+            [CXX, "-print-sysroot"], text=True).strip()) / "mingw/include"
+        if not sysroot.is_dir():
+            sysroot = Path("/usr/x86_64-w64-mingw32/include")
+        import re as _re
+        names = set()
+        for cc in (work / MINI).glob("*.cc"):
+            names.update(_re.findall(r'#include\s+<([A-Z][^>]+\.h)>', cc.read_text(errors="ignore")))
+        names.update(_re.findall(r'#include\s+<([A-Z][^>]+\.h)>', (HERE / "mini_main.cc").read_text(errors="ignore")))
+        names.update(_re.findall(r'#include\s+<([A-Z][^>]+\.h)>', (HERE / "setup.cc").read_text(errors="ignore")))
+        for name in names:
+            if (overlay / name).exists():
+                continue
+            for cand in (sysroot / name.lower(), sysroot / name):
+                if cand.exists():
+                    (overlay / name).symlink_to(cand)
+                    break
+        incs.append("-I" + str(overlay))
+    common = [CXX, "-std=c++20", "-static", "-Os", "-s", "-DUNICODE", "-D_UNICODE",
+              "-DNOMINMAX", "-D_WIN32_WINNT=0x0601", *incs, "-mwindows", "manifest.o"]
     subprocess.run([*common, "-municode", HERE / "setup.cc", "-o", "setup.exe",
                     "-lsetupapi", "-lshlwapi", "-ladvapi32", "-lshell32", "-lole32", "-luuid",
                     "-lcrypt32"],
@@ -200,15 +249,36 @@ def compile_installer(work, version, count, license_text, output):
     subprocess.run([*common, HERE / "mini_main.cc", *sources, "-o", exe,
                     "-ladvapi32", "-lshell32", "-lcabinet"], cwd=work, check=True)
     # Chromium scans BN for an uncompressed setup executable and Chrome archive.
-    update = win32api.BeginUpdateResource(str(exe), False)
-    try:
-        win32api.UpdateResource(update, "BN", "CHROME.CAB", archive)
-        win32api.UpdateResource(update, "BN", "SETUP.EXE", (work / "setup.exe").read_bytes())
-        win32api.UpdateResource(update, 10, "CHROMIUM_LICENSE", license_text)
-    except BaseException:
-        win32api.EndUpdateResource(update, True)
-        raise
-    win32api.EndUpdateResource(update, False)
+    if ON_WINDOWS:
+        update = win32api.BeginUpdateResource(str(exe), False)
+        try:
+            win32api.UpdateResource(update, "BN", "CHROME.CAB", archive)
+            win32api.UpdateResource(update, "BN", "SETUP.EXE", (work / "setup.exe").read_bytes())
+            win32api.UpdateResource(update, 10, "CHROMIUM_LICENSE", license_text)
+        except BaseException:
+            win32api.EndUpdateResource(update, True)
+            raise
+        win32api.EndUpdateResource(update, False)
+    else:
+        # win32api is Windows-only. windres compiles the same BN resource
+        # tree (verified byte-structure-identical to the win32api result
+        # with pefile: BN/CHROME.CAB/1033, BN/SETUP.EXE/1033,
+        # 10/CHROMIUM_LICENSE/1033) directly into a fresh installer link.
+        (work / "license.txt").write_bytes(license_text if isinstance(license_text, bytes) else license_text.encode())
+        shutil.copy(work / "package/chrome.cab", work / "chrome.cab")
+        shutil.copy(work / "setup.exe", work / "setupres.exe")
+        (work / "payload.rc").write_text(
+            '1 24 "setup.manifest"\n'
+            'CHROME.CAB BN "chrome.cab"\n'
+            'SETUP.EXE BN "setupres.exe"\n'
+            'CHROMIUM_LICENSE 10 "license.txt"\n')
+        subprocess.run([WINDRES, "payload.rc", "-O", "coff", "-o", "payload.o"],
+                       cwd=work, check=True)
+        relink = [CXX, "-std=c++20", "-static", "-Os", "-s", "-DUNICODE", "-D_UNICODE",
+                  "-DNOMINMAX", "-D_WIN32_WINNT=0x0601", *incs, "-mwindows",
+                  "payload.o", HERE / "mini_main.cc", *sources, "-o", exe,
+                  "-ladvapi32", "-lshell32", "-lcabinet"]
+        subprocess.run(relink, cwd=work, check=True)
     exe.replace(output)
 
 
