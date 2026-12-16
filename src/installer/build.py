@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import time
 import subprocess
 import tempfile
 from urllib.request import urlopen
@@ -35,9 +36,16 @@ MINI = Path("chrome/installer/mini_installer")
 
 
 def fetch(path, fmt="TEXT"):
-    with urlopen(f"{SOURCE}{path.as_posix()}?format={fmt}", timeout=90) as response:
-        data = response.read()
-    return base64.b64decode(data) if fmt == "TEXT" else json.loads(data[5:])
+    # googlesource rate-limits parallel fetches with transient 503s
+    for attempt in range(6):
+        try:
+            with urlopen(f"{SOURCE}{path.as_posix()}?format={fmt}", timeout=90) as response:
+                data = response.read()
+            return base64.b64decode(data) if fmt == "TEXT" else json.loads(data[5:])
+        except Exception:
+            if attempt == 5:
+                raise
+            time.sleep(4 * (attempt + 1))
 
 
 def fetch_sources(work):
