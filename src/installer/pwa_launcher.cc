@@ -6,7 +6,7 @@
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int) {
     constexpr auto key =
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome-win7.exe";
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe";
     wchar_t browser[MAX_PATH];
     DWORD size = sizeof(browser);
     LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, key, nullptr, RRF_RT_REG_SZ,

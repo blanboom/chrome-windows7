@@ -89,12 +89,15 @@ def stage(work, offline):
     (version / "os_update_handler.exe").unlink(missing_ok=True)
     patch_pe = runpy.run_path(str(ROOT / "src/cw7/patch-pe-version.py"))["patch_pe"]
     patch_imports = runpy.run_path(str(ROOT / "src/cw7/patch-module-names.py"))["patch"]
+    patch_elevator = runpy.run_path(str(ROOT / "src/cw7/patch-elevation-service.py"))["patch"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
         if file.name in {"chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
-                          "optimization_guide_internal.dll"}:
+                          "optimization_guide_internal.dll", "elevation_service.exe"}:
             patch_imports(str(file))
+        if file.name == "elevation_service.exe":
+            patch_elevator(str(file))
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
@@ -125,6 +128,12 @@ def stage(work, offline):
                         *inputs,
                         "-lkernel32", "-lbcrypt", "-lws2_32", "-Wl,-e,DllMainCRTStartup",
                         "-o", name], cwd=work, check=True)
+    # DirectWrite COM wrapper (C++) built with mingw g++, not zig.
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-std=c99",
+                    str(cw7 / "w7dw.c"), str(cw7 / "w7dw.def"), "-ldwrite",
+                    "-o", "w7dw.dll"], cwd=work, check=True)
+    shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
+    shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
         for pattern in ("api-ms-*.dll", "w7*.dll"):
             for file in proxies.glob(pattern):

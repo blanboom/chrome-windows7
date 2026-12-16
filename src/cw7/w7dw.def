@@ -1,0 +1,3 @@
+LIBRARY w7dw.dll
+EXPORTS
+    DWriteCreateFactory=W7DWriteCreateFactory @1
