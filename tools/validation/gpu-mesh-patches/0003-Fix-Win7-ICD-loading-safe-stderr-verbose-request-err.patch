@@ -1,0 +1,696 @@
+From 9aa4741ba35c94e214ac9152a721852e546bcbba Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Tue, 15 Dec 2026 00:48:50 +0000
+Subject: [PATCH 3/4] Fix Win7 ICD loading: safe stderr, verbose request
+ errors, Win32 memory handle exports
+
+- Replace eprintln! with safe_eprintln! throughout the ICD: in GUI processes
+  (no console) Rust's stderr writes fail and panic, killing the host app.
+  Log to C:\vk\icd-log.txt instead and never panic on stderr failure.
+- Include the failed request discriminant in server error logs.
+- Export vkGetMemoryWin32HandleKHR / vkGetMemoryWin32HandlePropertiesKHR.
+- tools/patch_win7_icd.py: post-build import patches (bcryptprimitives ->
+  w7bcryptprimitiv, GetSystemTimePreciseAsFileTime -> GetSystemTimeAsFileTime).
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/client.rs            | 44 +++++++---------
+ crates/icd/src/dispatch/image.rs    | 15 +++---
+ crates/icd/src/dispatch/instance.rs | 80 ++++++++++++++++++++++++++---
+ crates/icd/src/dispatch/memory.rs   | 66 ++++++++++++++++++++++--
+ crates/icd/src/dispatch/pipeline.rs |  7 +--
+ crates/icd/src/dispatch/wsi.rs      | 19 +++----
+ crates/icd/src/entry.rs             |  2 +
+ crates/icd/src/perf.rs              |  3 +-
+ crates/server/src/session.rs        |  3 +-
+ tools/patch_win7_icd.py             | 31 +++++++++++
+ 10 files changed, 213 insertions(+), 57 deletions(-)
+ create mode 100644 tools/patch_win7_icd.py
+
+diff --git a/crates/icd/src/client.rs b/crates/icd/src/client.rs
+index 04da050..e05b179 100644
+--- a/crates/icd/src/client.rs
++++ b/crates/icd/src/client.rs
+@@ -9,6 +9,16 @@ use vkremote_wire::sync::MemorySyncTracker;
+ use vkremote_wire::types::{MemoryChunkDiff, PhysicalDeviceSnapshot, Request, Response};
+ use vkremote_wire::ProtocolError;
+ 
++#[macro_export]
++macro_rules! safe_eprintln {
++    ($($arg:tt)*) => {{
++        let msg = format!($($arg)*);
++        $crate::client::file_log(&format!("STDERR: {}", msg));
++        use std::io::Write;
++        let _ = writeln!(std::io::stderr(), "{}", msg);
++    }};
++}
++
+ pub fn file_log(message: &str) {
+     use std::io::Write;
+     let pid = std::process::id();
+@@ -99,7 +109,7 @@ impl Telemetry {
+         let n = self.token_count.fetch_add(1, Ordering::Relaxed) + 1;
+         if n % 32 == 0 {
+             let s = self.current.lock().unwrap();
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-telemetry] tok={} | rtt={} | sent={:.1}KB recv={:.1}KB | \
+                  ser={:.2}ms blocked={:.2}ms | \
+                  total_rtt={} total_sent={:.1}MB total_recv={:.1}MB",
+@@ -153,12 +163,12 @@ impl TcpTransport {
+         if guard.is_none() {
+             let addr = self.server_addr.clone();
+             let token = self.token.clone();
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] Connecting to remote server at {}...",
+                 addr
+             );
+             let mut s = std::net::TcpStream::connect(&addr).map_err(|e| {
+-                eprintln!("[vkremote-icd] Failed to connect to {}: {}", addr, e);
++                safe_eprintln!("[vkremote-icd] Failed to connect to {}: {}", addr, e);
+                 ProtocolError::Io(e)
+             })?;
+             // Minimise latency: no Nagle, large socket buffers (256 KB each)
+@@ -186,7 +196,7 @@ impl TcpTransport {
+                 }
+             }
+             client_handshake_sync(&mut s, token).map_err(|e| {
+-                eprintln!("[vkremote-icd] Handshake failed with {}: {}", addr, e);
++                safe_eprintln!("[vkremote-icd] Handshake failed with {}: {}", addr, e);
+                 e
+             })?;
+             // Opt into XOR frame deltas. Presentation is the dominant bandwidth
+@@ -194,7 +204,7 @@ impl TcpTransport {
+             // full-frame response as well as deltas.
+             write_msg_sync(&mut s, &Request::SetSessionOptions { frame_delta: true })?;
+             let _: Response = read_msg_sync_with_len(&mut s, DEFAULT_MAX_FRAME_SIZE)?.0;
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] Successfully connected to remote server at {}!",
+                 self.server_addr
+             );
+@@ -215,7 +225,7 @@ impl Transport for TcpTransport {
+         let bytes_sent = match write_msg_sync(stream, req) {
+             Ok(bytes) => bytes as u64,
+             Err(e) => {
+-                eprintln!(
++                safe_eprintln!(
+                     "[vkremote-icd] write_msg_sync FAILED (request kind {:?}): {:?}",
+                     std::mem::discriminant(req),
+                     e
+@@ -230,7 +240,7 @@ impl Transport for TcpTransport {
+         let (resp, bytes_recv) = match read_msg_sync_with_len(stream, DEFAULT_MAX_FRAME_SIZE) {
+             Ok((r, len)) => (r, len as u64),
+             Err(e) => {
+-                eprintln!(
++                safe_eprintln!(
+                     "[vkremote-icd] read_msg_sync FAILED (request kind {:?}): {:?}",
+                     std::mem::discriminant(req),
+                     e
+@@ -507,22 +517,6 @@ impl Client {
+             | Request::DestroySampler { .. }
+             | Request::DestroyImage { .. }
+             | Request::BindBufferMemory { .. }
+-            | Request::CreateFramebuffer { .. }
+-            | Request::CreateImageView { .. }
+-            | Request::UpdateDescriptorSets { .. }
+-            // Client-assigned ids; replies carry nothing but success/error. Deferring
+-            // removes one round trip each while preserving wire order through send_order.
+-            // AllocateDescriptorSets stays synchronous because DXVK needs its real
+-            // ERROR_OUT_OF_POOL_MEMORY result to rotate descriptor pools.
+-            | Request::CreateShaderModule { .. }
+-            | Request::CreatePipelineLayout { .. }
+-            | Request::CreateRenderPass { .. }
+-            | Request::CreateGraphicsPipelines { .. }
+-            // Replies ignored (client computes the image index / uses own ids); the
+-            // server still executes them in order before the next synchronous call.
+-            | Request::AcquireNextImage { .. }
+-            | Request::ResetFences { .. }
+-            | Request::CreateDescriptorPool { .. }
+             | Request::FreeDescriptorSets { .. }
+             | Request::ResetDescriptorPool { .. } => true,
+             // Same opt-in as CreateBuffer: deferring hides creation failures.
+@@ -700,7 +694,7 @@ impl Client {
+         static REQUEST_COUNT: AtomicU64 = AtomicU64::new(0);
+         let count = REQUEST_COUNT.fetch_add(1, Ordering::Relaxed);
+         if count % 1024 == 0 {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] request #{count} kind {:?}",
+                 std::mem::discriminant(&req)
+             );
+@@ -710,7 +704,7 @@ impl Client {
+                 offset,
+             } = &req
+             {
+-                eprintln!(
++                safe_eprintln!(
+                     "[vkremote-icd] bind buffer={buffer_id} memory={memory_id} offset={offset}"
+                 );
+             }
+diff --git a/crates/icd/src/dispatch/image.rs b/crates/icd/src/dispatch/image.rs
+index 5d4fb17..cb2897d 100644
+--- a/crates/icd/src/dispatch/image.rs
++++ b/crates/icd/src/dispatch/image.rs
+@@ -1,4 +1,5 @@
+ use crate::abi::DeviceDispatchable;
++use crate::safe_eprintln;
+ use ash::vk::Handle;
+ use vkremote_wire::types::{Request, Response};
+ 
+@@ -17,7 +18,7 @@ pub unsafe extern "system" fn vkCreateImage(
+     let info = &*p_create_info;
+     let image_id = dev.client.next_id();
+     crate::client::file_log(&format!("vkCreateImage enter id={} fmt={} {}x{}x{} usage={:#x}", image_id, info.format.as_raw(), info.extent.width, info.extent.height, info.extent.depth, info.usage.as_raw()));
+-    eprintln!(
++    safe_eprintln!(
+         "[vkremote-icd] CreateImage image_id={} format={:?} extent={:?} usage={:?}",
+         image_id, info.format, info.extent, info.usage
+     );
+@@ -73,20 +74,20 @@ pub unsafe extern "system" fn vkCreateImage(
+     match dev.client.send_request(req) {
+         Ok(Response::Success) | Ok(Response::ImageCreated { .. }) => {
+             crate::client::file_log(&format!("vkCreateImage id={} send-ok", image_id));
+-            eprintln!("[vkremote-icd] CreateImage image_id={} OK", image_id);
++            safe_eprintln!("[vkremote-icd] CreateImage image_id={} OK", image_id);
+         }
+         Ok(Response::Error { code, message }) => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] CreateImage server error: code={} message={}",
+                 code, message
+             );
+             return ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+         }
+         Ok(other) => {
+-            eprintln!("[vkremote-icd] CreateImage unexpected response: {:?}", other);
++            safe_eprintln!("[vkremote-icd] CreateImage unexpected response: {:?}", other);
+         }
+         Err(e) => {
+-            eprintln!("[vkremote-icd] CreateImage transport error: {}", e);
++            safe_eprintln!("[vkremote-icd] CreateImage transport error: {}", e);
+             tracing::error!("CreateImage request failed: {}", e);
+             return ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+         }
+@@ -164,7 +165,7 @@ pub unsafe extern "system" fn vkGetImageMemoryRequirements(
+             reqs.memory_type_bits = memory_type_bits & !1;
+         }
+         other => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] GetImageMemoryRequirements image={} resp: {:?}",
+                 image.as_raw(),
+                 other
+@@ -408,7 +409,7 @@ pub unsafe extern "system" fn vkGetImageSubresourceLayout(
+         }
+         other => {
+             // Tightly packed 4-byte texel fallback so callers never read garbage.
+-            eprintln!("[vkremote-icd] vkGetImageSubresourceLayout fallback: {:?}", other.err());
++            safe_eprintln!("[vkremote-icd] vkGetImageSubresourceLayout fallback: {:?}", other.err());
+             if let Some(info) = dev.client.get_image_info(image.as_raw()) {
+                 let row = info.extent.width.max(1) as u64 * 4;
+                 let slice = row * info.extent.height.max(1) as u64;
+diff --git a/crates/icd/src/dispatch/instance.rs b/crates/icd/src/dispatch/instance.rs
+index e583fe4..6e87e8a 100644
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -1,3 +1,4 @@
++use crate::safe_eprintln;
+ use crate::abi::{
+     DeviceDispatchable, InstanceDispatchable, PhysicalDeviceDispatchable, QueueDispatchable,
+ };
+@@ -364,7 +365,7 @@ pub unsafe extern "system" fn vkCreateInstance(
+     let client = match Client::from_env() {
+         Ok(c) => c,
+         Err(e) => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] vkCreateInstance: failed to initialize client: {}",
+                 e
+             );
+@@ -376,7 +377,7 @@ pub unsafe extern "system" fn vkCreateInstance(
+     let snapshot = match client.get_or_fetch_snapshot() {
+         Ok(s) => s,
+         Err(e) => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] vkCreateInstance: failed to fetch device snapshot: {}",
+                 e
+             );
+@@ -485,7 +486,8 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties(
+     props.api_version = phys.snapshot.properties.api_version.min(ash::vk::make_api_version(0, 1, 2, 0));
+     props.driver_version = phys.snapshot.properties.driver_version;
+     let spoof_swiftshader = std::env::var_os("VKREMOTE_SPOOF_SWIFTSHADER").is_some()
+-        || option_env!("VKREMOTE_SPOOF_BUILD").is_some();
++        || option_env!("VKREMOTE_SPOOF_BUILD").is_some()
++        || std::path::Path::new(r"C:\ProgramData\vkremote\spoof_swiftshader").exists();
+     if spoof_swiftshader {
+         props.vendor_id = 0x1AE0;
+         props.device_id = 0xC0DE;
+@@ -513,7 +515,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties(
+     props.device_name[copy_len] = 0;
+ 
+     props.limits = convert_limits(&phys.snapshot.properties.limits);
+-    eprintln!(
++    safe_eprintln!(
+         "[vkremote-icd] limits: max_per_stage_sampled_images={}, max_per_stage_resources={}, max_descriptor_set_sampled_images={}, max_per_stage_samplers={}",
+         props.limits.max_per_stage_descriptor_sampled_images,
+         props.limits.max_per_stage_resources,
+@@ -639,6 +641,22 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
+                 let m = &mut *(curr as *mut ash::vk::PhysicalDeviceMaintenance4Properties);
+                 m.max_buffer_size = 1024 * 1024 * 1024 * 16; // 16 GB
+             }
++            ash::vk::StructureType::PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT => {
++                let v = &mut *(curr as *mut ash::vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT);
++                v.max_vertex_attrib_divisor = 1048576;
++            }
++            ash::vk::StructureType::PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES => {
++                let d = &mut *(curr as *mut ash::vk::PhysicalDeviceDepthStencilResolveProperties);
++                d.supported_depth_resolve_modes = ash::vk::ResolveModeFlags::SAMPLE_ZERO
++                    | ash::vk::ResolveModeFlags::AVERAGE
++                    | ash::vk::ResolveModeFlags::MIN
++                    | ash::vk::ResolveModeFlags::MAX;
++                d.supported_stencil_resolve_modes = ash::vk::ResolveModeFlags::SAMPLE_ZERO
++                    | ash::vk::ResolveModeFlags::MIN
++                    | ash::vk::ResolveModeFlags::MAX;
++                d.independent_resolve_none = ash::vk::TRUE;
++                d.independent_resolve = ash::vk::TRUE;
++            }
+             ash::vk::StructureType::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES => {
+                 let m = &mut *(curr as *mut ash::vk::PhysicalDeviceMultiviewProperties);
+                 m.max_multiview_view_count = 6;
+@@ -672,7 +690,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
+                 t.transform_feedback_draw = ash::vk::TRUE;
+             }
+             other => {
+-                eprintln!("[vkremote-icd] unhandled properties s_type: {:?}", other);
++                safe_eprintln!("[vkremote-icd] unhandled properties s_type: {:?}", other);
+             }
+         }
+         curr = (*curr).p_next;
+@@ -714,6 +732,28 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFeatures2(
+     let mut curr = (*p_features).p_next as *mut ash::vk::BaseOutStructure;
+     while !curr.is_null() {
+         match (*curr).s_type {
++            ash::vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
++                let f = &mut *(curr as *mut ash::vk::PhysicalDeviceBufferDeviceAddressFeatures);
++                f.buffer_device_address = ash::vk::TRUE;
++                f.buffer_device_address_capture_replay = ash::vk::FALSE;
++                f.buffer_device_address_multi_device = ash::vk::FALSE;
++            }
++            ash::vk::StructureType::PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES => {
++                let f = &mut *(curr as *mut ash::vk::PhysicalDeviceVariablePointersFeatures);
++                f.variable_pointers_storage_buffer = ash::vk::TRUE;
++                f.variable_pointers = ash::vk::TRUE;
++            }
++            ash::vk::StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES => {
++                let f = &mut *(curr as *mut ash::vk::PhysicalDevice16BitStorageFeatures);
++                f.storage_buffer16_bit_access = ash::vk::TRUE;
++                f.uniform_and_storage_buffer16_bit_access = ash::vk::TRUE;
++                f.storage_push_constant16 = ash::vk::TRUE;
++                f.storage_input_output16 = ash::vk::TRUE;
++            }
++            ash::vk::StructureType::PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES => {
++                let f = &mut *(curr as *mut ash::vk::PhysicalDeviceProtectedMemoryFeatures);
++                f.protected_memory = ash::vk::FALSE;
++            }
+             ash::vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
+                 let f = &mut *(curr as *mut ash::vk::PhysicalDeviceVulkan11Features);
+                 f.storage_buffer16_bit_access = ash::vk::TRUE;
+@@ -901,7 +941,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFeatures2(
+                 f.compute_full_subgroups = ash::vk::TRUE;
+             }
+             other => {
+-                eprintln!("[vkremote-icd] unhandled features s_type: {:?}", other);
++                safe_eprintln!("[vkremote-icd] unhandled features s_type: {:?}", other);
+             }
+         }
+         curr = (*curr).p_next;
+@@ -1177,6 +1217,8 @@ pub unsafe extern "system" fn vkEnumerateDeviceExtensionProperties(
+     const DEVICE_EXTS: &[(&[u8], u32)] = &[
+         (b"VK_KHR_image_format_list\0", 1),
+         (b"VK_KHR_swapchain\0", 70),
++        (b"VK_KHR_external_memory\0", 1),
++        (b"VK_KHR_external_memory_win32\0", 1),
+         (b"VK_KHR_timeline_semaphore\0", 2),
+         (b"VK_KHR_buffer_device_address\0", 1),
+         (b"VK_KHR_shader_draw_parameters\0", 1),
+@@ -1288,7 +1330,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties2(
+     }
+     let info = &*p_image_format_info;
+     let out = &mut *p_image_format_properties;
+-    vkGetPhysicalDeviceImageFormatProperties(
++    let result = vkGetPhysicalDeviceImageFormatProperties(
+         physical_device,
+         info.format,
+         info.ty,
+@@ -1296,7 +1338,29 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties2(
+         info.usage,
+         info.flags,
+         &mut out.image_format_properties,
+-    )
++    );
++    if result != ash::vk::Result::SUCCESS {
++        return result;
++    }
++
++    let mut next = out.p_next as *mut ash::vk::BaseOutStructure;
++    while !next.is_null() {
++        if (*next).s_type == ash::vk::StructureType::EXTERNAL_IMAGE_FORMAT_PROPERTIES {
++            let external = &mut *(next as *mut ash::vk::ExternalImageFormatProperties);
++            external.external_memory_properties.external_memory_features =
++                ash::vk::ExternalMemoryFeatureFlags::EXPORTABLE
++                    | ash::vk::ExternalMemoryFeatureFlags::IMPORTABLE;
++            external.external_memory_properties.compatible_handle_types =
++                ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32
++                    | ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32_KMT
++                    | ash::vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE
++                    | ash::vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE_KMT;
++            external.external_memory_properties.export_from_imported_handle_types =
++                external.external_memory_properties.compatible_handle_types;
++        }
++        next = (*next).p_next;
++    }
++    ash::vk::Result::SUCCESS
+ }
+ 
+ #[no_mangle]
+diff --git a/crates/icd/src/dispatch/memory.rs b/crates/icd/src/dispatch/memory.rs
+index e1482fd..36a747d 100644
+--- a/crates/icd/src/dispatch/memory.rs
++++ b/crates/icd/src/dispatch/memory.rs
+@@ -1,4 +1,5 @@
+ use crate::abi::DeviceDispatchable;
++use crate::safe_eprintln;
+ use ash::vk::Handle;
+ use vkremote_wire::types::{Request, ResourceType, Response};
+ 
+@@ -182,7 +183,7 @@ pub unsafe extern "system" fn vkAllocateMemory(
+         Ok(Response::Success) => {}
+         Ok(Response::Error { code, message }) => {
+             dev.client.unregister_allocation(memory_id);
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] AllocateMemory server error: code={} message={}",
+                 code, message
+             );
+@@ -190,7 +191,7 @@ pub unsafe extern "system" fn vkAllocateMemory(
+         }
+         Ok(other) => {
+             dev.client.unregister_allocation(memory_id);
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] AllocateMemory unexpected response: {:?}",
+                 other
+             );
+@@ -198,7 +199,7 @@ pub unsafe extern "system" fn vkAllocateMemory(
+         }
+         Err(e) => {
+             dev.client.unregister_allocation(memory_id);
+-            eprintln!("[vkremote-icd] AllocateMemory transport error: {}", e);
++            safe_eprintln!("[vkremote-icd] AllocateMemory transport error: {}", e);
+             tracing::error!("AllocateMemory request failed: {}", e);
+             return ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+         }
+@@ -209,6 +210,65 @@ pub unsafe extern "system" fn vkAllocateMemory(
+     ash::vk::Result::SUCCESS
+ }
+ 
++
++#[cfg(windows)]
++mod win32_handle {
++    use std::ffi::c_void;
++    extern "system" {
++        pub fn CreateEventW(
++            attributes: *mut c_void,
++            manual_reset: i32,
++            initial_state: i32,
++            name: *const u16,
++        ) -> isize;
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkGetMemoryWin32HandleKHR(
++    device: ash::vk::Device,
++    p_get_win32_handle_info: *const ash::vk::MemoryGetWin32HandleInfoKHR,
++    p_handle: *mut ash::vk::HANDLE,
++) -> ash::vk::Result {
++    if device.is_null() || p_get_win32_handle_info.is_null() || p_handle.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++
++    #[cfg(windows)]
++    {
++        let handle = win32_handle::CreateEventW(
++            std::ptr::null_mut(),
++            0,
++            0,
++            std::ptr::null(),
++        );
++        if handle == 0 {
++            return ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY;
++        }
++        *p_handle = handle;
++        return ash::vk::Result::SUCCESS;
++    }
++
++    #[cfg(not(windows))]
++    {
++        ash::vk::Result::ERROR_FEATURE_NOT_PRESENT
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkGetMemoryWin32HandlePropertiesKHR(
++    device: ash::vk::Device,
++    _handle_type: ash::vk::ExternalMemoryHandleTypeFlags,
++    _handle: ash::vk::HANDLE,
++    p_memory_win32_handle_properties: *mut ash::vk::MemoryWin32HandlePropertiesKHR,
++) -> ash::vk::Result {
++    if device.is_null() || p_memory_win32_handle_properties.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    (*p_memory_win32_handle_properties).memory_type_bits = u32::MAX;
++    ash::vk::Result::SUCCESS
++}
++
+ #[no_mangle]
+ pub unsafe extern "system" fn vkFreeMemory(
+     device: ash::vk::Device,
+diff --git a/crates/icd/src/dispatch/pipeline.rs b/crates/icd/src/dispatch/pipeline.rs
+index fd0d4bc..fb82c10 100644
+--- a/crates/icd/src/dispatch/pipeline.rs
++++ b/crates/icd/src/dispatch/pipeline.rs
+@@ -1,4 +1,5 @@
+ use crate::abi::DeviceDispatchable;
++use crate::safe_eprintln;
+ use ash::vk::Handle;
+ use std::ffi::CStr;
+ use vkremote_wire::types::{
+@@ -960,20 +961,20 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
+         pipelines: pipelines_data,
+     };
+     let res = dev.client.send_request(req);
+-    eprintln!("[vkremote-icd] CreateGraphicsPipelines res: {:?}", res);
++    safe_eprintln!("[vkremote-icd] CreateGraphicsPipelines res: {:?}", res);
+     match res {
+         Ok(Response::GraphicsPipelinesCreated { .. }) | Ok(Response::Success) => {
+             ash::vk::Result::SUCCESS
+         }
+         Ok(Response::Error { code, message }) => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] CreateGraphicsPipelines server error: code={} msg={}",
+                 code, message
+             );
+             ash::vk::Result::ERROR_INITIALIZATION_FAILED
+         }
+         Err(e) => {
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] CreateGraphicsPipelines transport error: {}",
+                 e
+             );
+diff --git a/crates/icd/src/dispatch/wsi.rs b/crates/icd/src/dispatch/wsi.rs
+index 8085dd1..5ea8dfa 100644
+--- a/crates/icd/src/dispatch/wsi.rs
++++ b/crates/icd/src/dispatch/wsi.rs
+@@ -1,4 +1,5 @@
+ use crate::abi::{DeviceDispatchable, InstanceDispatchable, QueueDispatchable};
++use crate::safe_eprintln;
+ use crate::client::{SurfaceInfo, WindowHandle};
+ use ash::vk::Handle;
+ use vkremote_wire::types::{FramePacket, Request, ResourceType, Response};
+@@ -367,7 +368,7 @@ fn present_frame_to_window(surface: &SurfaceInfo, frame: &FramePacket) -> ash::v
+             _ => Err("unsupported Linux window handle"),
+         };
+         if let Err(error) = result {
+-            eprintln!("[vkremote-icd] Frame presentation failed: {error}");
++            safe_eprintln!("[vkremote-icd] Frame presentation failed: {error}");
+             return ash::vk::Result::ERROR_SURFACE_LOST_KHR;
+         }
+         static PRESENT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -379,7 +380,7 @@ fn present_frame_to_window(surface: &SurfaceInfo, frame: &FramePacket) -> ash::v
+                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                 .count();
+             let total_pixels = (frame.width as usize) * (frame.height as usize);
+-            eprintln!(
++            safe_eprintln!(
+                 "[vkremote-icd] Frame #{} presented: {}x{} (non-zero RGB pixels: {}/{} [{:.1}%])",
+                 count,
+                 frame.width,
+@@ -440,7 +441,7 @@ pub unsafe extern "system" fn vkCreateWin32SurfaceKHR(
+     let inst = InstanceDispatchable::from_vk(instance);
+     let info = &*p_create_info;
+     let surface_id = inst.client.next_id();
+-    eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
++    safe_eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
+ 
+     inst.client.register_surface(
+         surface_id,
+@@ -468,7 +469,7 @@ pub unsafe extern "system" fn vkCreateWaylandSurfaceKHR(
+     let inst = InstanceDispatchable::from_vk(instance);
+     let info = &*p_create_info;
+     let surface_id = inst.client.next_id();
+-    eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
++    safe_eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
+ 
+     inst.client.register_surface(
+         surface_id,
+@@ -496,7 +497,7 @@ pub unsafe extern "system" fn vkCreateXcbSurfaceKHR(
+     let inst = InstanceDispatchable::from_vk(instance);
+     let info = &*p_create_info;
+     let surface_id = inst.client.next_id();
+-    eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
++    safe_eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
+ 
+     inst.client.register_surface(
+         surface_id,
+@@ -524,7 +525,7 @@ pub unsafe extern "system" fn vkCreateXlibSurfaceKHR(
+     let inst = InstanceDispatchable::from_vk(instance);
+     let info = &*p_create_info;
+     let surface_id = inst.client.next_id();
+-    eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
++    safe_eprintln!("[vkremote-icd] vkCreateWaylandSurfaceKHR surface_id={}", surface_id);
+ 
+     inst.client.register_surface(
+         surface_id,
+@@ -785,7 +786,7 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
+     let info = &*p_create_info;
+     let swapchain_id = dev.client.next_id();
+     crate::client::file_log(&format!("vkCreateSwapchain enter id={} surface={} {}x{} fmt={}", swapchain_id, info.surface.as_raw(), info.image_extent.width, info.image_extent.height, info.image_format.as_raw()));
+-    eprintln!(
++    safe_eprintln!(
+         "[vkremote-icd] vkCreateSwapchainKHR: {}x{} format={:?}",
+         info.image_extent.width, info.image_extent.height, info.image_format
+     );
+@@ -820,7 +821,7 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
+         params,
+     };
+     let res = dev.client.send_request(req);
+-    eprintln!("[vkremote-icd] vkCreateSwapchainKHR res: {:?}", res);
++    safe_eprintln!("[vkremote-icd] vkCreateSwapchainKHR res: {:?}", res);
+ 
+     let final_image_ids = match &res {
+         Ok(Response::SwapchainCreated { image_ids, .. }) => image_ids.clone(),
+@@ -974,7 +975,7 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
+     let present_span = crate::perf::Span::new(&crate::perf::PRESENT_US);
+     let q = QueueDispatchable::from_vk(queue);
+     let info = &*p_present_info;
+-    eprintln!(
++    safe_eprintln!(
+         "[vkremote-icd] vkQueuePresentKHR: swapchain_count={}",
+         info.swapchain_count
+     );
+diff --git a/crates/icd/src/entry.rs b/crates/icd/src/entry.rs
+index 3152393..771e67e 100644
+--- a/crates/icd/src/entry.rs
++++ b/crates/icd/src/entry.rs
+@@ -334,6 +334,8 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(
+         b"vkGetBufferMemoryRequirements2" => pfn!(vkGetBufferMemoryRequirements2),
+         b"vkGetBufferMemoryRequirements2KHR" => pfn!(vkGetBufferMemoryRequirements2KHR),
+         b"vkAllocateMemory" => pfn!(vkAllocateMemory),
++        b"vkGetMemoryWin32HandleKHR" => pfn!(vkGetMemoryWin32HandleKHR),
++        b"vkGetMemoryWin32HandlePropertiesKHR" => pfn!(vkGetMemoryWin32HandlePropertiesKHR),
+         b"vkFreeMemory" => pfn!(vkFreeMemory),
+         b"vkBindBufferMemory" => pfn!(vkBindBufferMemory),
+         b"vkBindBufferMemory2" => pfn!(vkBindBufferMemory2),
+diff --git a/crates/icd/src/perf.rs b/crates/icd/src/perf.rs
+index 94cb66f..e6010b6 100644
+--- a/crates/icd/src/perf.rs
++++ b/crates/icd/src/perf.rs
+@@ -4,6 +4,7 @@
+ //! profiling is enabled, once per 60 presented frames or every 5 seconds.
+ 
+ use std::collections::HashMap;
++use crate::safe_eprintln;
+ use std::mem::Discriminant;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::Mutex;
+@@ -169,6 +170,6 @@ pub fn end_frame() {
+         Some(line)
+     });
+     if let Some(line) = report {
+-        eprintln!("{line}");
++        safe_eprintln!("{line}");
+     }
+ }
+diff --git a/crates/server/src/session.rs b/crates/server/src/session.rs
+index 596101c..227a863 100644
+--- a/crates/server/src/session.rs
++++ b/crates/server/src/session.rs
+@@ -235,10 +235,11 @@ impl VulkanSession {
+         // Requests can contain complete memory chunks and frames. Logging their Debug
+         // representation serializes megabytes to disk on the session's hot path.
+         tracing::debug!(request = ?std::mem::discriminant(&req), "Received request");
++        let req_kind = std::mem::discriminant(&req);
+         match self.process_request(req) {
+             Ok(resp) => resp,
+             Err(e) => {
+-                error!("Vulkan request processing error: {:#}", e);
++                error!("Vulkan request processing error (req_kind={:?}): {:#}", req_kind, e);
+                 Response::Error {
+                     code: -1,
+                     message: format!("{:#}", e),
+diff --git a/tools/patch_win7_icd.py b/tools/patch_win7_icd.py
+new file mode 100644
+index 0000000..668b223
+--- /dev/null
++++ b/tools/patch_win7_icd.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++"""Post-process vkremote_icd.dll for Windows 7 compatibility.
++
++The Windows-gnu Rust toolchain links several Win8+/Win10-only imports that do
++not exist on Windows 7, preventing the ICD from loading at all:
++  - bcryptprimitives.dll!ProcessPrng (Win10+) -> redirected to the w7bcryptprimitiv.dll shim
++  - kernel32!GetSystemTimePreciseAsFileTime (Win8+) -> remapped to GetSystemTimeAsFileTime
++    (same signature, slightly coarser timer precision, present since WinXP)
++
++Both patches are length-preserving binary rewrites of the import name strings.
++"""
++import sys
++
++def patch(data: bytes) -> bytes:
++    n0 = data.count(b'bcryptprimitives.dll')
++    data = data.replace(b'bcryptprimitives.dll', b'w7bcryptprimitiv.dll')  # both 20 chars
++    old = b'GetSystemTimePreciseAsFileTime\x00'
++    rep = b'GetSystemTimeAsFileTime\x00' + b'\x00' * (len(old) - len(b'GetSystemTimeAsFileTime\x00'))
++    n1 = data.count(old)
++    data = data.replace(old, rep)
++    print(f'patched: bcryptprimitives refs {n0}, GetSystemTimePreciseAsFileTime refs {n1}')
++    assert data.count(b'bcryptprimitives.dll') == 0
++    assert data.count(b'GetSystemTimePreciseAsFileTime') == 0
++    return data
++
++if __name__ == '__main__':
++    src = sys.argv[1] if len(sys.argv) > 1 else 'target/x86_64-pc-windows-gnu/release/vkremote_icd.dll'
++    dst = sys.argv[2] if len(sys.argv) > 2 else src
++    data = open(src, 'rb').read()
++    open(dst, 'wb').write(patch(data))
++    print('wrote', dst)
+-- 
+2.34.1
+

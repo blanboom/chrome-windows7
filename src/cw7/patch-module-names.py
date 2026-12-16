@@ -20,8 +20,15 @@ PROXY = {
 
 def patch(path):
     proxies = PROXY.copy()
-    if os.path.basename(path).lower() == 'chrome.exe':
+    basename = os.path.basename(path).lower()
+    if basename == 'chrome.exe':
         proxies[b'ntdll.dll'] = b'w7nt.dll'
+    if basename == 'elevation_service.exe':
+        # The service needs kernel32 compatibility for Win8+ time/thread APIs.
+        # Its other OS imports already exist on Win7, but the stock ncrypt key
+        # store cannot create the AES key used by App-Bound Encryption; use the
+        # repo's software-key-store compatible ncrypt shim for that surface.
+        proxies = {b'kernel32.dll': b'w7k32.dll', b'ncrypt.dll': b'w7nc.dll'}
     data = bytearray(open(path, 'rb').read())
     pe = pefile.PE(path, fast_load=True)
     pe.parse_data_directories(directories=[

@@ -11,14 +11,21 @@
 using std::wstring;
 
 namespace {
-const wchar_t kName[] = L"Google Chrome (Windows 7)";
+const wchar_t kName[] = L"Google Chrome";
+const wchar_t kProgId[] = L"ChromeHTML";
 const wchar_t kRegistered[] = L"Software\\RegisteredApplications";
 const wchar_t* const kSchemes[] = {L"http", L"https"};
 const wchar_t* const kExtensions[] = {L".htm", L".html", L".shtml", L".xhtml"};
-const wstring kClient = L"Software\\Clients\\StartMenuInternet\\ChromeWin7";
-const wstring kClass = L"Software\\Classes\\ChromeWin7HTML";
-const wstring kAppPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome-win7.exe";
-const wstring kUninstall = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ChromeWin7";
+const wstring kClient = L"Software\\Clients\\StartMenuInternet\\Google Chrome";
+const wstring kClass = L"Software\\Classes\\ChromeHTML";
+const wstring kAppPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe";
+const wstring kUninstall = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Google Chrome";
+const wstring kElevationService = L"GoogleChromeElevationService";
+const wstring kElevationDisplay = L"Google Chrome Elevation Service";
+const wstring kElevationClsid = L"{708860E0-F641-4611-8895-7D867DD3675B}";
+const wstring kElevationIid = L"{1BF5208B-295F-4992-B5F4-3A9BB6494838}";
+const wstring kOleAutomationMarshaler = L"{00020424-0000-0000-C000-000000000046}";
+const wstring kChromeAppGuid = L"{8A69D345-D564-463c-AFF1-A69D9E530F96}";
 
 void Check(bool success) {
     if (!success) {
@@ -66,6 +73,104 @@ void Set(const wstring& key, const wchar_t* name, const wstring& value) {
                                value.c_str(), (value.size() + 1) * sizeof(wchar_t)));
 }
 
+void SetDword(const wstring& key, const wchar_t* name, DWORD value) {
+    CheckStatus(RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), name, REG_DWORD,
+                               &value, sizeof(value)));
+}
+
+void SetView(const wstring& key, const wchar_t* name, const wstring& value, REGSAM view) {
+    HKEY handle = nullptr;
+    CheckStatus(RegCreateKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, nullptr, 0,
+                                KEY_SET_VALUE | view, nullptr, &handle, nullptr));
+    LONG status = RegSetValueExW(handle, name, 0, REG_SZ,
+                                 reinterpret_cast<const BYTE*>(value.c_str()),
+                                 (value.size() + 1) * sizeof(wchar_t));
+    RegCloseKey(handle);
+    CheckStatus(status);
+}
+
+void RegisterElevationService(const wstring& app) {
+    const wstring service_exe = app + L"\\" + kVersion + L"\\elevation_service.exe";
+    if (!PathFileExistsW(service_exe.c_str()))
+        throw static_cast<DWORD>(ERROR_FILE_NOT_FOUND);
+
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr,
+                                       SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    Check(manager != nullptr);
+    SC_HANDLE service = OpenServiceW(manager, kElevationService.c_str(),
+                                     SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START);
+    const wstring binary = L"\"" + service_exe + L"\"";
+    const wchar_t dependencies[] = L"RPCSS\0";
+    if (service) {
+        Check(ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                                   SERVICE_ERROR_NORMAL, binary.c_str(), nullptr, nullptr,
+                                   dependencies, nullptr, nullptr, kElevationDisplay.c_str()));
+    } else {
+        service = CreateServiceW(manager, kElevationService.c_str(), kElevationDisplay.c_str(),
+                                 SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START,
+                                 SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                                 SERVICE_ERROR_NORMAL, binary.c_str(), nullptr, nullptr,
+                                 dependencies, nullptr, nullptr);
+        if (!service) {
+            DWORD error = GetLastError();
+            CloseServiceHandle(manager);
+            throw error;
+        }
+    }
+    SERVICE_DESCRIPTION description{
+        const_cast<wchar_t*>(L"Provides privileged operations for Google Chrome.")};
+    ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description);
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+
+    const wstring classes = L"Software\\Classes\\";
+    Set(classes + L"CLSID\\" + kElevationClsid, L"AppID", kElevationClsid);
+    Set(classes + L"AppID\\" + kElevationClsid, L"LocalService", kElevationService);
+    for (REGSAM view : {static_cast<REGSAM>(0), static_cast<REGSAM>(KEY_WOW64_32KEY)}) {
+        const wstring interface_key = classes + L"Interface\\" + kElevationIid;
+        SetView(interface_key, nullptr, L"Interface " + kElevationIid, view);
+        SetView(interface_key + L"\\ProxyStubClsid32", nullptr, kOleAutomationMarshaler, view);
+        SetView(interface_key + L"\\TypeLib", nullptr, kElevationIid, view);
+        SetView(interface_key + L"\\TypeLib", L"Version", L"1.0", view);
+    }
+    const wstring typelib = classes + L"TypeLib\\" + kElevationIid + L"\\1.0";
+    Set(typelib, nullptr, L"TypeLib for Interface " + kElevationIid);
+    Set(typelib + L"\\0\\win32", nullptr, service_exe);
+    Set(typelib + L"\\0\\win64", nullptr, service_exe);
+    Set(L"Software\\Google\\Update\\ClientState\\" + kChromeAppGuid,
+        kElevationService.c_str(), kElevationService);
+}
+
+void UnregisterElevationService() {
+    if (SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        if (SC_HANDLE service = OpenServiceW(manager, kElevationService.c_str(),
+                                             SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE)) {
+            SERVICE_STATUS status{};
+            ControlService(service, SERVICE_CONTROL_STOP, &status);
+            for (int i = 0; i < 20; ++i) {
+                if (!QueryServiceStatus(service, &status) || status.dwCurrentState == SERVICE_STOPPED)
+                    break;
+                Sleep(100);
+            }
+            DeleteService(service);
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(manager);
+    }
+    const wstring classes = L"Software\\Classes\\";
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (classes + L"CLSID\\" + kElevationClsid).c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (classes + L"AppID\\" + kElevationClsid).c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (classes + L"Interface\\" + kElevationIid).c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (classes + L"TypeLib\\" + kElevationIid).c_str());
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      (L"Software\\Google\\Update\\ClientState\\" + kChromeAppGuid).c_str(),
+                      0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, kElevationService.c_str());
+        RegCloseKey(key);
+    }
+}
+
 void Shortcut(const wstring& path, const wstring& exe) {
     IShellLinkW* link = nullptr;
     Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
@@ -91,27 +196,34 @@ void Register(const wstring& app) {
     const wstring icon = L"\"" + exe + L"\",0";
     const wstring command = L"\"" + exe + L"\"";
     const wstring caps = kClient + L"\\Capabilities";
+    RegisterElevationService(app);
     Set(kClient, nullptr, kName);
     Set(kClient + L"\\DefaultIcon", nullptr, icon);
     Set(kClient + L"\\shell\\open\\command", nullptr, command);
     Set(caps, L"ApplicationName", kName);
-    Set(caps, L"ApplicationDescription", L"Browse the web with Google Chrome on Windows 7.");
+    Set(caps, L"ApplicationDescription", L"Access the web with Google Chrome.");
     Set(caps, L"ApplicationIcon", icon);
+    Set(caps + L"\\Startmenu", L"StartMenuInternet", L"chrome.exe");
     for (auto scheme : kSchemes)
-        Set(caps + L"\\URLAssociations", scheme, L"ChromeWin7HTML");
+        Set(caps + L"\\URLAssociations", scheme, kProgId);
     for (auto ext : kExtensions)
-        Set(caps + L"\\FileAssociations", ext, L"ChromeWin7HTML");
+        Set(caps + L"\\FileAssociations", ext, kProgId);
     Set(kClass, nullptr, L"Chrome HTML Document");
     Set(kClass, L"URL Protocol", L"");
     Set(kClass + L"\\DefaultIcon", nullptr, icon);
     Set(kClass + L"\\shell\\open\\command", nullptr, command + L" -- \"%1\"");
+    Set(kClass + L"\\Application", L"AppUserModelId", L"Chrome");
+    Set(kClass + L"\\Application", L"ApplicationIcon", icon);
     Set(kRegistered, kName, caps);
     Set(kAppPath, nullptr, exe);
     Set(kAppPath, L"Path", app);
     Set(kUninstall, L"DisplayName", kName);
     Set(kUninstall, L"DisplayIcon", icon);
     Set(kUninstall, L"DisplayVersion", kVersion);
+    Set(kUninstall, L"Publisher", L"Google LLC");
     Set(kUninstall, L"InstallLocation", app);
+    SetDword(kUninstall, L"NoModify", 1);
+    SetDword(kUninstall, L"NoRepair", 1);
     Set(kUninstall, L"UninstallString", L"\"" + app + L"\\Installer\\setup.exe\" --uninstall");
     for (int folder : {CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS})
         Shortcut(LinkPath(folder), exe);
@@ -126,11 +238,12 @@ void ClearChoice(const wstring& association) {
     DWORD size = sizeof(progid);
     LONG status = RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"ProgId",
                                RRF_RT_REG_SZ, nullptr, progid, &size);
-    if (status == ERROR_SUCCESS && !_wcsicmp(progid, L"ChromeWin7HTML"))
+    if (status == ERROR_SUCCESS && !_wcsicmp(progid, kProgId))
         CheckStatus(RegDeleteKeyW(HKEY_CURRENT_USER, key.c_str()));
 }
 
 void Unregister() {
+    UnregisterElevationService();
     for (int folder : {CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS})
         DeleteFileW(LinkPath(folder).c_str());
     RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, kRegistered, kName);
@@ -321,7 +434,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         if (arg.starts_with(prefix) && source.empty()) source = arg.substr(prefix.size());
     }
     LocalFree(argv);
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Global\\ChromeWin7Setup");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Global\\ChromeSetup");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS)
         return ERROR_BUSY;
 
@@ -329,10 +442,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     IProgressDialog* dialog = nullptr;
     DWORD result = 0;
     try {
-        const wstring root = ShellFolderPath(CSIDL_PROGRAM_FILES) + L"\\Google\\ChromeWin7";
+        const wstring root = ShellFolderPath(CSIDL_PROGRAM_FILES) + L"\\Google\\Chrome";
         SetCurrentDirectoryW(ShellFolderPath(CSIDL_WINDOWS).c_str());
         if (uninstall) {
-            if (silent || MessageBoxW(nullptr, L"Uninstall Google Chrome for Windows 7?",
+            if (silent || MessageBoxW(nullptr, L"Uninstall Google Chrome?",
                                       kName, MB_YESNO | MB_ICONQUESTION) == IDYES)
                 Uninstall(root);
         } else {
