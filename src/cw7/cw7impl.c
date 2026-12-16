@@ -55,11 +55,20 @@ BOOL WINAPI cw7_InitializeCriticalSectionEx(LPCRITICAL_SECTION lpCriticalSection
         if (nt) rtl = (rtlfn)GetProcAddress(nt, "RtlInitializeCriticalSectionEx");
         if (!rtl) rtl = (rtlfn)-1;
     }
-    /* Win7's RtlInitializeCriticalSectionEx rejects the Win8.1+ high flag
-       bits (for example RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO). Keep
-       the low documented bits and drop flags the Win7 implementation tests. */
-    Flags &= ~0xF8000000u;
-    if (rtl != (rtlfn)-1) return rtl(lpCriticalSection, dwSpinCount, Flags) >= 0 ? TRUE : FALSE;
+    /* Win7's RtlInitializeCriticalSectionEx only accepts
+       RTL_CRITICAL_SECTION_NO_DEBUG_INFO (0x01000000). The Win8.1+ flags
+       0x02000000/0x04000000 (static init / force debug info) are rejected
+       with STATUS_INVALID_PARAMETER, so strip everything else. */
+    Flags &= 0x01000000u;
+    if (rtl != (rtlfn)-1) {
+        NTSTATUS st = rtl(lpCriticalSection, dwSpinCount, Flags);
+        if (st >= 0) return TRUE;
+        typedef ULONG (WINAPI *errfn)(NTSTATUS);
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        errfn cv = nt ? (errfn)GetProcAddress(nt, "RtlNtStatusToDosError") : 0;
+        SetLastError(cv ? cv(st) : 87L /* ERROR_INVALID_PARAMETER */);
+        return FALSE;
+    }
     return InitializeCriticalSectionAndSpinCount(lpCriticalSection, dwSpinCount);
 }
 
@@ -210,9 +219,22 @@ typedef struct _CW7_PPAL {
    [DWORD count][array of {ATTR, SIZE, VALUE} entries]
    Attribute identifiers are the documented PROC_THREAD_ATTRIBUTE_* constants. */
 
+/* Debug traces are opt-in: CW7_DEBUG=1 in the environment enables them.
+   Default-off keeps customer machines free of C:/w7logs writes. */
+static int cw7_debug_enabled(void){
+    static int v=-1;
+    if(v<0){
+        char b[8];
+        DWORD n=GetEnvironmentVariableA("CW7_DEBUG",b,sizeof(b));
+        v=(n>0&&b[0]=='1')?1:0;
+    }
+    return v;
+}
+
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err);
 static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
     DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
     if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
@@ -453,6 +475,7 @@ typedef VOID (WINAPI *DELPAL_T)(PVOID);
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,PVOID,PVOID,BOOL,DWORD,PVOID,LPCWSTR,PVOID,PVOID);
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err){
     DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
     if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
@@ -724,6 +747,7 @@ HANDLE WINAPI cw7_CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWOR
 static DWORD cw7tick0;
 static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_PTR d2){
     DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
     if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
@@ -1198,6 +1222,10 @@ FARPROC WINAPI cw7_GetProcAddress(HMODULE m,LPCSTR name){
         if(!cw7i_stricmp("SetHandleInformation",name))return (FARPROC)cw7_SetHandleInformation;
         if(!cw7i_stricmp("CloseHandle",name))return (FARPROC)cw7_CloseHandle;
         if(!cw7i_stricmp("CreateFileMappingW",name))return (FARPROC)cw7_CreateFileMappingW;
+        /* win7 kernel32 exports InitializeCriticalSectionEx but rejects the
+           win8+ flag bits; callers resolving it dynamically must get the
+           sanitized wrapper just like static imports do */
+        if(!cw7i_stricmp("InitializeCriticalSectionEx",name))return (FARPROC)cw7_InitializeCriticalSectionEx;
     }
     return r;
 }

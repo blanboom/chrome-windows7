@@ -27,8 +27,8 @@ WINDRES = "windres" if ON_WINDOWS else "x86_64-w64-mingw32-windres"
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-VERSION = "159.0.8154.59"
-OFFLINE_SHA256 = "cf56f362007a61886934db6569d3b96b20a8147256dad5c8d79cadd77b621f0f"
+VERSION = "159.0.8154.108"
+OFFLINE_SHA256 = "1f4dd03f4cbf51fa6955672683416bcbf8a322f3d9223d27bb107244eb72451e"
 REVISION = "bc287c876c84be24b80a1d214a07e4203a9843c8"
 SOURCE = f"https://chromium.googlesource.com/chromium/src/+/{REVISION}/"
 MINI = Path("chrome/installer/mini_installer")
@@ -103,7 +103,9 @@ def stage(work, offline):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
         if file.name in {"chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
-                          "optimization_guide_internal.dll", "elevation_service.exe"}:
+                          "optimization_guide_internal.dll", "elevation_service.exe",
+                          "widevinecdm.dll", "notification_helper.exe",
+                          "elevated_tracing_service.exe"}:
             patch_imports(str(file))
         if file.name == "elevation_service.exe":
             patch_elevator(str(file))
@@ -148,15 +150,17 @@ def stage(work, offline):
     shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
     shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
-        for pattern in ("api-ms-*.dll", "w7*.dll"):
-            for file in proxies.glob(pattern):
-                if file.name not in rebuild:
-                    shutil.copyfile(file, dest / file.name)
+        # Only the w7*-named shims ship: every api-ms-* import is rewritten
+        # to those names, so the apiset-named copies are dead weight and must
+        # never reach System32 where they would fake Win8+ API availability
+        # for unrelated software.
+        for file in proxies.glob("w7*.dll"):
+            if file.name not in rebuild:
+                shutil.copyfile(file, dest / file.name)
         for name in rebuild:
             shutil.copyfile(work / name, dest / name)
         for name in ("dcomp.dll", "d3d12.dll"):
             shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
-        shutil.copy(proxies / "bcryptprimitives.dll", dest)
         shutil.copy(work / "version.dll", dest)
     return app
 
