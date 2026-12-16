@@ -354,7 +354,10 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     // runtime shim there. version.dll is deliberately excluded: placing it in
     // System32 would hijack version.dll resolution system-wide.
     const wstring vdir = stage + L"\\" + kVersion;
-    for (auto pattern : {L"w7*.dll", L"api-ms-*.dll"}) {
+    // Only w7*.dll names are mirrored: they collide with nothing else on the
+    // system, whereas api-ms-* names in System32 would make third-party
+    // software (Electron, Qt) detect Win8+ APIs that do not actually work.
+    for (auto pattern : {L"w7*.dll"}) {
         WIN32_FIND_DATAW found;
         HANDLE scan = FindFirstFileW((vdir + L"\\" + pattern).c_str(), &found);
         if (scan == INVALID_HANDLE_VALUE)
