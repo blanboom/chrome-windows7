@@ -55,11 +55,20 @@ BOOL WINAPI cw7_InitializeCriticalSectionEx(LPCRITICAL_SECTION lpCriticalSection
         if (nt) rtl = (rtlfn)GetProcAddress(nt, "RtlInitializeCriticalSectionEx");
         if (!rtl) rtl = (rtlfn)-1;
     }
-    /* Win7's RtlInitializeCriticalSectionEx rejects the Win8.1+ high flag
-       bits (for example RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO). Keep
-       the low documented bits and drop flags the Win7 implementation tests. */
-    Flags &= ~0xF8000000u;
-    if (rtl != (rtlfn)-1) return rtl(lpCriticalSection, dwSpinCount, Flags) >= 0 ? TRUE : FALSE;
+    /* Win7's RtlInitializeCriticalSectionEx only accepts
+       RTL_CRITICAL_SECTION_NO_DEBUG_INFO (0x01000000). The Win8.1+ flags
+       0x02000000/0x04000000 (static init / force debug info) are rejected
+       with STATUS_INVALID_PARAMETER, so strip everything else. */
+    Flags &= 0x01000000u;
+    if (rtl != (rtlfn)-1) {
+        NTSTATUS st = rtl(lpCriticalSection, dwSpinCount, Flags);
+        if (st >= 0) return TRUE;
+        typedef ULONG (WINAPI *errfn)(NTSTATUS);
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        errfn cv = nt ? (errfn)GetProcAddress(nt, "RtlNtStatusToDosError") : 0;
+        SetLastError(cv ? cv(st) : 87L /* ERROR_INVALID_PARAMETER */);
+        return FALSE;
+    }
     return InitializeCriticalSectionAndSpinCount(lpCriticalSection, dwSpinCount);
 }
 
@@ -123,8 +132,18 @@ BOOL WINAPI cw7_SetDefaultDllDirectories(DWORD flags) {
     typedef BOOL (WINAPI *SetDirs)(DWORD);
     SetDirs set_dirs = (SetDirs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
                                               "SetDefaultDllDirectories");
-    if (set_dirs)
+    if (set_dirs) {
+        /* chrome strips its own install dir from the dll search path by
+           passing USER_DIRS|SYSTEM32 only. On Win7 the w7* shims live in
+           the install dir, so delay-loads break once that dir is dropped
+           (the System32 mirror was merely masking this). Re-include the
+           application dir while keeping working-directory hijacking blocked. */
+        if (cw7_on_win7() &&
+            (flags & (LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32)) &&
+            !(flags & LOAD_LIBRARY_SEARCH_APPLICATION_DIR))
+            flags |= LOAD_LIBRARY_SEARCH_APPLICATION_DIR;
         return set_dirs(flags);
+    }
     return TRUE;
 }
 
@@ -210,10 +229,24 @@ typedef struct _CW7_PPAL {
    [DWORD count][array of {ATTR, SIZE, VALUE} entries]
    Attribute identifiers are the documented PROC_THREAD_ATTRIBUTE_* constants. */
 
+/* Debug traces are opt-in: CW7_DEBUG=1 in the environment enables them.
+   Default-off keeps customer machines free of C:/w7logs writes. */
+static int cw7_debug_enabled(void){
+    static int v=-1;
+    if(v<0){
+        char b[8];
+        DWORD n=GetEnvironmentVariableA("CW7_DEBUG",b,sizeof(b));
+        v=(n>0&&b[0]=='1')?1:0;
+    }
+    return v;
+}
+
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err);
 static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
+    DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[200];int n=0;const char* hh="0123456789abcdef";
     for(const char* p=tag;*p&&n<40;p++)buf[n++]=*p;
@@ -224,6 +257,7 @@ static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 
 /* custom self-consistent attribute list implementation; native win7 layout is
@@ -450,8 +484,10 @@ typedef BOOL (WINAPI *UPDPAL_T)(PVOID,DWORD,DWORD_PTR,PVOID,SIZE_T,PVOID,PSIZE_T
 typedef VOID (WINAPI *DELPAL_T)(PVOID);
 typedef BOOL (WINAPI *CPW_T)(LPCWSTR,LPWSTR,PVOID,PVOID,BOOL,DWORD,PVOID,LPCWSTR,PVOID,PVOID);
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err){
+    DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA("C:/w7logs/cp-log.txt",0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[600];int n=0;
     const char* hh="0123456789abcdef";
@@ -469,6 +505,7 @@ static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWO
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 /* handle tolerance fixes: win7 kernel rejects HANDLE_FLAG_PROTECT_FROM_CLOSE(0x2)
    and is strict about invalid closes where chrome expects win10 leniency */
@@ -551,13 +588,17 @@ static int cw7_on_win7(void){
     return v;
 }
 
-/* Chrome 159's User-Agent Client Hints code assumes Kernel32Version is
-   at least Windows 10. A standard UA override selects its low-entropy path. */
-static const WCHAR user_agent[] =
-    L" --user-agent=\"Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 "
-    L"(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36\"";
+/* chrome.dll's UA-CH GetPlatformVersion() is binary-patched at build time
+   to clamp pre-Win10 enums to the Win10 fallback, so the UA override is no
+   longer needed: Chrome produces its native frozen "Windows NT 10.0" UA.
+   OnDeviceAiDefaultEnabled is intentionally absent: it triggers a multi-GB
+   on-device model download with no DirectML/D3D12 backing on Win7. */
+/* --ignore-gpu-blocklist is essential on Win7: Chromium 159's GPU blocklist
+   excludes pre-Win10 entirely, so without it the GPU process never even tries
+   hardware acceleration - on physical machines with fully working native
+   drivers just the same. It is a no-op where nothing is blocklisted. */
 static const WCHAR features[] =
-    L" --enable-features=OptimizationHints,OnDeviceAiDefaultEnabled,Glic,NetworkServiceInProcess2";
+    L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
@@ -625,7 +666,6 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
     const WCHAR *defaults[] = {
-        has_switch(cmd, L"user-agent") ? L"" : user_agent,
         has_switch(cmd, L"enable-features") ? L"" : features,
         !cw7_gpu_mesh_swiftshader() ||
                 has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
@@ -719,8 +759,10 @@ HANDLE WINAPI cw7_CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWOR
 
 static DWORD cw7tick0;
 static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_PTR d2){
+    DWORD e_=GetLastError();
+    if(!cw7_debug_enabled())return;
     HANDLE hf=CreateFileA((cw7logpath(cw7lp),cw7lp),0x40000000,7,0,4,0x80,0);
-    if(hf==(HANDLE)-1)return;
+    if(hf==(HANDLE)-1){SetLastError(e_);return;}
     SetFilePointer(hf,0,0,2);
     char buf[176];int n=0;
     const char*hh="0123456789abcdef";
@@ -752,6 +794,7 @@ static void cw7lograw(const char*tag,ULONG_PTR a,ULONG_PTR b,ULONG_PTR c2,ULONG_
     buf[n++]=13;buf[n++]=10;
     DWORD w;WriteFile(hf,buf,n,&w,0);
     CloseHandle(hf);
+    SetLastError(e_);
 }
 BOOL WINAPI cw7_DuplicateHandle(HANDLE sp,HANDLE sh,HANDLE tp,HANDLE*th,DWORD acc,BOOL inh,DWORD opt){
     return DuplicateHandle(sp,sh,tp,th,acc,inh,opt);
@@ -1192,6 +1235,10 @@ FARPROC WINAPI cw7_GetProcAddress(HMODULE m,LPCSTR name){
         if(!cw7i_stricmp("SetHandleInformation",name))return (FARPROC)cw7_SetHandleInformation;
         if(!cw7i_stricmp("CloseHandle",name))return (FARPROC)cw7_CloseHandle;
         if(!cw7i_stricmp("CreateFileMappingW",name))return (FARPROC)cw7_CreateFileMappingW;
+        /* win7 kernel32 exports InitializeCriticalSectionEx but rejects the
+           win8+ flag bits; callers resolving it dynamically must get the
+           sanitized wrapper just like static imports do */
+        if(!cw7i_stricmp("InitializeCriticalSectionEx",name))return (FARPROC)cw7_InitializeCriticalSectionEx;
     }
     return r;
 }
@@ -1232,76 +1279,28 @@ static BOOL cw7_large_decommit(void* base,ULONG_PTR size){
 
 void* WINAPI cw7_VirtualAlloc(void* base,ULONG_PTR size,DWORD type,DWORD prot){
     void* r;
-    ULONG_PTR origbase=(ULONG_PTR)base;
-    int pure_reserve=(type&MEM_RESERVE)&&!(type&MEM_COMMIT);
-    int large=cw7_on_win7()&&pure_reserve&&size>=CW7LARGEMIN;
-    if(large){
-        r=cw7_large_reserve(base,size,prot);
-        if(r)return r;
-    }
+    /* Empirically verified on Win7 (sectest2/3): native VirtualAlloc handles
+       MEM_RESERVE of 512MB-4TB including high-address and exact-base requests,
+       with correct commit accounting and zero-filled recommit. The old
+       SEC_RESERVE section emulation was unnecessary and harmful: emulated
+       decommit never released commit charge and skipped zeroing NOACCESS-but-
+       committed pages, both memory exhaustion and stale-content corruption.
+       Pass everything through to the real implementation. */
 
     type&=~0x00020000u; /* MEM_RESERVE_PLACEHOLDER: win8+ only */
     type&=~0x00040000u; /* MEM_REPLACE_PLACEHOLDER */
     r=VirtualAlloc(base,size,type,prot);
     if(r){
-        if(size>=0x10000)cw7lograw("vay",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
+        if(size>=0x1000000)cw7lograw("vay",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)type);
         return r;
     }
 
-    /* Pages inside SEC_RESERVE views stay committed after emulated decommit;
-       MEM_COMMIT can therefore fail with ERROR_INVALID_ADDRESS on Win7. In
-       that case changing protection is sufficient: the pages already exist. */
-    if(cw7_on_win7()&&(type&MEM_COMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
-        DWORD old=0;
-        if(VirtualProtect(base,size,prot,&old)){
-            cw7lograw("vcommit",(ULONG_PTR)base,size,(ULONG_PTR)prot,0);
-            return base;
-        }
-    }
-
-    if(large){
-        /* Win10 callers probe random hints across the 128TB VA space; Win7
-           only exposes 8TB. Scan aligned candidates using section-backed
-           reservations instead of failing the partition/v8 bootstrap. */
-        ULONG_PTR al=size;
-        if(al&(al-1))al=0x100000000ULL;
-        if(al<0x100000000ULL)al=0x100000000ULL;
-        ULONG_PTR cand=al;
-        while(cand+size<=0x7ff00000000ULL){
-            r=cw7_large_reserve((void*)cand,size,prot);
-            if(r){cw7lograw("secal",origbase?origbase:cand,size,(ULONG_PTR)r,0);return r;}
-            cand+=al;
-        }
-        cw7lograw("secfail",origbase,size,al,(ULONG_PTR)GetLastError());
-    }
-    if(size>=0x10000)cw7lograw("vaf",origbase,size,0,(ULONG_PTR)GetLastError());
+    cw7lograw("vaf",(ULONG_PTR)base,size,(ULONG_PTR)type,(ULONG_PTR)GetLastError());
+    cw7lograw("vafp",(ULONG_PTR)prot,0,0,0);
     return 0;
 }
 
 int WINAPI cw7_VirtualFree(void* base,ULONG_PTR size,DWORD type){
-    if(cw7_on_win7()){
-        if((type&MEM_RELEASE)&&size==0){
-            int idx;
-            cw7_large_enter();
-            idx=cw7_large_find((ULONG_PTR)base);
-            cw7_large_leave();
-            if(idx>=0){
-                BOOL r=UnmapViewOfFile(base);
-                if(r){
-                    cw7_large_enter();
-                    if(idx<cw7_nlarge&&cw7_large[idx].base==(ULONG_PTR)base)cw7_large[idx].size=0;
-                    cw7_large_leave();
-                }
-                cw7lograw("secfree",(ULONG_PTR)base,(ULONG_PTR)r,(ULONG_PTR)GetLastError(),0);
-                return r;
-            }
-        }
-        if((type&MEM_DECOMMIT)&&base&&cw7_large_containing((ULONG_PTR)base)>=0){
-            BOOL r=cw7_large_decommit(base,size);
-            cw7lograw("secdec",(ULONG_PTR)base,size,(ULONG_PTR)r,(ULONG_PTR)GetLastError());
-            return r;
-        }
-    }
     return VirtualFree(base,size,type);
 }
 
