@@ -353,6 +353,22 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     // Common). System32 stays readable inside the sandbox, so mirror every
     // runtime shim there. version.dll is deliberately excluded: placing it in
     // System32 would hijack version.dll resolution system-wide.
+    // Remove legacy shim files from pre-v23 installs: the bcryptprimitives.dll
+    // stub shadowed the real system CNG library with only ProcessPrng exported,
+    // and the api-ms-*.dll copies are unreferenced since imports are rewritten
+    // to w7* names. Leftovers would keep interfering with module resolution.
+    for (auto dest : {stage, stage + L"\\" + kVersion}) {
+        DeleteFileW((dest + L"\\bcryptprimitives.dll").c_str());
+        WIN32_FIND_DATAW legacy;
+        HANDLE scan = FindFirstFileW((dest + L"\\api-ms-win-*.dll").c_str(), &legacy);
+        if (scan != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(legacy.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    DeleteFileW((dest + L"\\" + legacy.cFileName).c_str());
+            } while (FindNextFileW(scan, &legacy));
+            FindClose(scan);
+        }
+    }
     const wstring vdir = stage + L"\\" + kVersion;
     // Only w7*.dll names are mirrored: they collide with nothing else on the
     // system, whereas api-ms-* names in System32 would make third-party
@@ -364,8 +380,10 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
             continue;
         do {
             if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                // Overwrite stale copies of our own shims (in-use files
+                // silently fail, degrading to the old no-overwrite behavior).
                 CopyFileW((vdir + L"\\" + found.cFileName).c_str(),
-                          (wstring(system) + L"\\" + found.cFileName).c_str(), FALSE);
+                          (wstring(system) + L"\\" + found.cFileName).c_str(), TRUE);
                 Check(PathFileExistsW((wstring(system) + L"\\" + found.cFileName).c_str()));
             }
         } while (FindNextFileW(scan, &found));

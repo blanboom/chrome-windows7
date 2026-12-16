@@ -132,8 +132,18 @@ BOOL WINAPI cw7_SetDefaultDllDirectories(DWORD flags) {
     typedef BOOL (WINAPI *SetDirs)(DWORD);
     SetDirs set_dirs = (SetDirs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
                                               "SetDefaultDllDirectories");
-    if (set_dirs)
+    if (set_dirs) {
+        /* chrome strips its own install dir from the dll search path by
+           passing USER_DIRS|SYSTEM32 only. On Win7 the w7* shims live in
+           the install dir, so delay-loads break once that dir is dropped
+           (the System32 mirror was merely masking this). Re-include the
+           application dir while keeping working-directory hijacking blocked. */
+        if (cw7_on_win7() &&
+            (flags & (LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32)) &&
+            !(flags & LOAD_LIBRARY_SEARCH_APPLICATION_DIR))
+            flags |= LOAD_LIBRARY_SEARCH_APPLICATION_DIR;
         return set_dirs(flags);
+    }
     return TRUE;
 }
 
@@ -584,7 +594,7 @@ static int cw7_on_win7(void){
    OnDeviceAiDefaultEnabled is intentionally absent: it triggers a multi-GB
    on-device model download with no DirectML/D3D12 backing on Win7. */
 static const WCHAR features[] =
-    L" --enable-features=OptimizationHints,Glic,NetworkServiceInProcess2";
+    L" --enable-features=NetworkServiceInProcess2";
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
