@@ -173,6 +173,13 @@ def stage(work, offline):
                 shutil.copyfile(file, dest / file.name)
         for name in rebuild:
             shutil.copyfile(work / name, dest / name)
+        # chrome_elf resolves ProcessPrng at runtime by module name
+        # ("bcryptprimitives.dll") and int3-dies when it is missing; Win7's
+        # real system bcryptprimitives.dll does not export ProcessPrng.
+        # Ship the shim under the canonical name too: it re-exports the six
+        # CNG interface getters to the real system library, so nothing is
+        # shadowed, while ProcessPrng keeps chrome_elf alive.
+        shutil.copyfile(work / "w7bp.dll", dest / "bcryptprimitives.dll")
         for name in ("dcomp.dll", "d3d12.dll"):
             shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
         shutil.copy(work / "version.dll", dest)
