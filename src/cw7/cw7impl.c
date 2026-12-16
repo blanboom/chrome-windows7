@@ -578,13 +578,13 @@ static int cw7_on_win7(void){
     return v;
 }
 
-/* Chrome 159's User-Agent Client Hints code assumes Kernel32Version is
-   at least Windows 10. A standard UA override selects its low-entropy path. */
-static const WCHAR user_agent[] =
-    L" --user-agent=\"Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 "
-    L"(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36\"";
+/* chrome.dll's UA-CH GetPlatformVersion() is binary-patched at build time
+   to clamp pre-Win10 enums to the Win10 fallback, so the UA override is no
+   longer needed: Chrome produces its native frozen "Windows NT 10.0" UA.
+   OnDeviceAiDefaultEnabled is intentionally absent: it triggers a multi-GB
+   on-device model download with no DirectML/D3D12 backing on Win7. */
 static const WCHAR features[] =
-    L" --enable-features=OptimizationHints,OnDeviceAiDefaultEnabled,Glic,NetworkServiceInProcess2";
+    L" --enable-features=OptimizationHints,Glic,NetworkServiceInProcess2";
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
@@ -652,7 +652,6 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
     const WCHAR *defaults[] = {
-        has_switch(cmd, L"user-agent") ? L"" : user_agent,
         has_switch(cmd, L"enable-features") ? L"" : features,
         !cw7_gpu_mesh_swiftshader() ||
                 has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
