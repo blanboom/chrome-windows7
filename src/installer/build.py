@@ -99,6 +99,7 @@ def stage(work, offline):
     patch_imports = runpy.run_path(str(ROOT / "src/cw7/patch-module-names.py"))["patch"]
     patch_elevator = runpy.run_path(str(ROOT / "src/cw7/patch-elevation-service.py"))["patch"]
     patch_pa_mask = runpy.run_path(str(ROOT / "src/cw7/patch-pa-mask.py"))["patch_pa_mask"]
+    patch_ua_platform = runpy.run_path(str(ROOT / "src/cw7/patch-ua-platform.py"))["patch_ua_platform"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
@@ -113,6 +114,11 @@ def stage(work, offline):
             # Win7 has 8TB of user VA vs Win10's 128TB: keep PartitionAlloc's
             # randomized reserve hints in range so probes stop failing.
             patch_pa_mask(str(file))
+        if file.name == "chrome.dll":
+            # UA-CH GetPlatformVersion() hits NOTREACHED on Win7 (enum < 7);
+            # clamp to the Win10 fallback so Chrome stops depending on the
+            # injected --user-agent bypass.
+            patch_ua_platform(str(file))
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
