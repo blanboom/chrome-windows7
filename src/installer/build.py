@@ -100,6 +100,7 @@ def stage(work, offline):
     patch_elevator = runpy.run_path(str(ROOT / "src/cw7/patch-elevation-service.py"))["patch"]
     patch_pa_mask = runpy.run_path(str(ROOT / "src/cw7/patch-pa-mask.py"))["patch_pa_mask"]
     patch_ua_platform = runpy.run_path(str(ROOT / "src/cw7/patch-ua-platform.py"))["patch_ua_platform"]
+    patch_critsec_mod = runpy.run_path(str(ROOT / "src/cw7/patch-critsec-flags.py"))
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
@@ -110,10 +111,16 @@ def stage(work, offline):
             patch_imports(str(file))
         if file.name == "elevation_service.exe":
             patch_elevator(str(file))
+        if file.name == "chrome_elf.dll":
+            file.write_bytes(patch_critsec_mod["patch"](file.read_bytes(), str(file)))
         if file.name == "chrome.exe":
             # Win7 has 8TB of user VA vs Win10's 128TB: keep PartitionAlloc's
             # randomized reserve hints in range so probes stop failing.
             patch_pa_mask(str(file))
+            # crashpad passes the Win8.1+ flag 0x10000000 to a dynamically
+            # resolved InitializeCriticalSectionEx, bypassing w7k32; Win7
+            # rejects it (0x57) and spams debug.log. Zero the flag constant.
+            file.write_bytes(patch_critsec_mod["patch"](file.read_bytes(), str(file)))
         if file.name == "chrome.dll":
             # UA-CH GetPlatformVersion() hits NOTREACHED on Win7 (enum < 7);
             # clamp to the Win10 fallback so Chrome stops depending on the
@@ -141,6 +148,7 @@ def stage(work, offline):
         "w7u32.dll": [cw7 / "cw7impl.c", proxies / "w7u32.dll.def",
                       "-DCW7_USER32", "-luser32", "-lcomctl32"],
         "w7nt.dll": [cw7 / "w7nt.c", cw7 / "w7nt.def", "-lntdll"],
+        "w7bp.dll": [cw7 / "cw7impl.c", proxies / "w7bp.dll.def"],
     }
     for name, inputs in rebuild.items():
         subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-shared", "-nostdlib",
