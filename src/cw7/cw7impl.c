@@ -633,6 +633,12 @@ static const WCHAR gpu_defaults[] =
     L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader"
     L" --enable-unsafe-webgpu";
 
+/* On Windows, content WebGPU only searches the D3D12 backend by default, which
+   cannot exist on Win7. Native Win7 GPU drivers do provide D3D11, so point
+   WebGPU at Dawn's D3D11 backend (no external-image requirement there). */
+static const WCHAR webgpu_d3d11_defaults[] =
+    L" --use-webgpu-adapter=d3d11 --enable-unsafe-webgpu";
+
 static BOOL cw7_gpu_mesh_swiftshader(void) {
     WCHAR value[16];
     DWORD n = GetEnvironmentVariableW(L"VKREMOTE_SPOOF_SWIFTSHADER", value, 16);
@@ -693,10 +699,10 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // injected, so this compatibility layer must not add one.
     const WCHAR *defaults[] = {
         has_switch(cmd, L"enable-features") ? L"" : features,
-        !cw7_gpu_mesh_swiftshader() ||
-                has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
+        has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
                 has_switch(cmd, L"use-webgpu-adapter")
-            ? L"" : gpu_defaults,
+            ? L""
+            : (cw7_gpu_mesh_swiftshader() ? gpu_defaults : webgpu_d3d11_defaults),
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
