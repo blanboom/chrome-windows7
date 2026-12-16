@@ -16,6 +16,19 @@ PROXY = {
     b'uiautomationcore.dll': b'w7uia.dll',
     b'bcryptprimitives.dll': b'w7bp.dll',
     b'ncrypt.dll': b'w7nc.dll',
+    b'dwrite.dll': b'w7dw.dll',
+    # Win8+ API-set contracts. The stock Win7 System32 copies either do not
+    # exist or forward to kernel32 exports that Win7 never had, so every
+    # reference must land on the repo's own shims instead.
+    b'api-ms-win-core-handle-l1-1-0.dll': b'w7h10.dll',
+    b'api-ms-win-core-synch-l1-2-0.dll': b'w7sc20.dll',
+    b'api-ms-win-core-realtime-l1-1-1.dll': b'w7rt11.dll',
+    b'api-ms-win-core-winrt-l1-1-0.dll': b'w7wr10.dll',
+    b'api-ms-win-core-winrt-string-l1-1-0.dll': b'w7ws10.dll',
+    b'api-ms-win-core-winrt-error-l1-1-0.dll': b'w7we10.dll',
+    b'api-ms-win-power-base-l1-1-0.dll': b'w7pb10.dll',
+    b'api-ms-win-power-setting-l1-1-0.dll': b'w7ps10.dll',
+    b'api-ms-win-shcore-scaling-l1-1-1.dll': b'w7sh11.dll',
 }
 
 def patch(path):
@@ -28,7 +41,11 @@ def patch(path):
         # Its other OS imports already exist on Win7, but the stock ncrypt key
         # store cannot create the AES key used by App-Bound Encryption; use the
         # repo's software-key-store compatible ncrypt shim for that surface.
-        proxies = {b'kernel32.dll': b'w7k32.dll', b'ncrypt.dll': b'w7nc.dll'}
+        # The Win8+ api-set contracts still need rewriting to the repo shims:
+        # Win7's System32 apiset copies forward to kernel32 exports that do
+        # not exist there.
+        apiset = {k: v for k, v in proxies.items() if k.startswith(b'api-ms-')}
+        proxies = {b'kernel32.dll': b'w7k32.dll', b'ncrypt.dll': b'w7nc.dll', **apiset}
     data = bytearray(open(path, 'rb').read())
     pe = pefile.PE(path, fast_load=True)
     pe.parse_data_directories(directories=[

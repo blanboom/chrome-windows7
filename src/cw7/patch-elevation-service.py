@@ -40,11 +40,30 @@ STUB = bytes([
     0xC3,                          # ret
 ])
 
+
+# PostProcessData additionally guards the upgrade path: profiles written by
+# the older CNG-key builds carry a 93-byte ciphertext blob (first byte 0x03 or
+# 0x04) where the passthrough scheme expects the bare 32-bit-byte plaintext
+# key. Passing that ciphertext through unchecked reaches
+# chrome.dll's CHECK_EQ(key.size(), 32u) and crashes the browser at startup.
+# libc++ std::string long layout keeps the size at +8; anything other than the
+# 32-byte plaintext is rejected with HRESULT 0x8004a003 so Chrome degrades and
+# rewrites the key instead of crashing.
+POST_STUB = bytes.fromhex(
+    "48837a0820"      # cmp qword [rdx+8], 0x20
+    "7412"            # je passthrough
+    "c60101"          # mov byte [rcx], 1
+    "c7410803a00480"  # mov dword [rcx+8], 0x8004a003
+    "41c60000"        # mov byte [r8], 0
+    "488bc1"          # mov rax, rcx
+    "c3"              # ret
+) + STUB
+
 # File offsets of PreProcessData and PostProcessData in the branded
 # 159.0.8154.59 elevation_service.exe, with their original prologue bytes.
 PATCHES = {
-    0x57AD0: bytes.fromhex("4157415641554154"),  # PreProcessData
-    0x58210: bytes.fromhex("4157415656575348"),  # PostProcessData
+    0x58AE0: bytes.fromhex("4157415641554154"),  # PreProcessData
+    0x59220: bytes.fromhex("4157415656575348"),  # PostProcessData
 }
 
 
@@ -52,15 +71,16 @@ def patch(path):
     with open(path, "r+b") as file:
         data = bytearray(file.read())
     for offset, prologue in PATCHES.items():
+        stub = POST_STUB if offset == 0x59220 else STUB
         current = bytes(data[offset:offset + len(prologue)])
-        if current == STUB[:len(prologue)]:
+        if current == stub[:len(prologue)]:
             continue  # Already patched.
         if current != prologue:
             raise ValueError(
                 f"Unexpected elevation_service.exe code at {offset:#x}: "
                 f"{current.hex()} (version-specific patch)")
-        data[offset:offset + len(STUB)] = STUB
-        end = offset + len(STUB)
+        data[offset:offset + len(stub)] = stub
+        end = offset + len(stub)
         data[end:end + 16] = b"\xcc" * 16
     with open(path, "wb") as file:
         file.write(data)

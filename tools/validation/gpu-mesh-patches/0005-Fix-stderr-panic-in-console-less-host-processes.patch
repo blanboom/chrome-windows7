@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Devin <devin@cognition.ai>
+Date: Tue, 16 Dec 2026 12:30:00 +0000
+Subject: [PATCH 5/5] Fix stderr panic in console-less host processes
+
+GUI-subsystem processes (chrome GPU process, rex UI) have invalid stdout/stderr
+handles. Any println!/eprintln! in the ICD then panics with "failed printing to
+stderr: Access is denied. (os error 5)", killing the caller mid-FFI. Redirect the
+process std handles at NUL when invalid, and install the panic hook at ICD entry
+negotiation time (not only vkCreateInstance) so every export is covered.
+
+---
+diff --git a/crates/icd/src/client.rs b/crates/icd/src/client.rs
+index e05b179..c78c2dc 100644
+--- a/crates/icd/src/client.rs
++++ b/crates/icd/src/client.rs
+@@ -32,7 +32,56 @@ pub fn file_log(message: &str) {
+     }
+ }
+ 
++/// On Windows, GUI processes (e.g. chrome's GPU process) may have no console:
++/// GetStdHandle then returns NULL, and every `println!`/`eprintln!` panics with
++/// "failed printing to stderr". Point the std handles at NUL so printing stays
++/// harmless instead of aborting the caller mid-FFI.
++#[cfg(windows)]
++fn fix_stdio_handles() {
++    type Handle = *mut std::ffi::c_void;
++    extern "system" {
++        fn GetStdHandle(which: i32) -> Handle;
++        fn SetStdHandle(which: i32, h: Handle) -> i32;
++        fn CreateFileA(
++            name: *const i8,
++            access: u32,
++            share: u32,
++            sa: *const std::ffi::c_void,
++            disp: u32,
++            attr: u32,
++            tmpl: Handle,
++        ) -> Handle;
++    }
++    const GENERIC_READ_WRITE: u32 = 0xC000_0000;
++    const OPEN_EXISTING: u32 = 3;
++    unsafe {
++        let nul = CreateFileA(
++            b"NUL\0".as_ptr() as *const i8,
++            GENERIC_READ_WRITE,
++            0,
++            std::ptr::null(),
++            OPEN_EXISTING,
++            0,
++            std::ptr::null_mut(),
++        );
++        if nul.is_null() || nul == usize::MAX as Handle {
++            return;
++        }
++        for which in [-11i32, -12i32] {
++            // STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
++            let cur = GetStdHandle(which);
++            if cur.is_null() || cur == usize::MAX as Handle {
++                SetStdHandle(which, nul);
++            }
++        }
++    }
++}
++
++#[cfg(not(windows))]
++fn fix_stdio_handles() {}
++
+ pub fn install_panic_hook() {
++    fix_stdio_handles();
+     use std::sync::Once;
+     static HOOK: Once = Once::new();
+     HOOK.call_once(|| {
+diff --git a/crates/icd/src/entry.rs b/crates/icd/src/entry.rs
+index 771e67e..13029f4 100644
+--- a/crates/icd/src/entry.rs
++++ b/crates/icd/src/entry.rs
+@@ -15,6 +15,7 @@ macro_rules! pfn {
+ pub unsafe extern "system" fn vk_icdNegotiateLoaderICDInterfaceVersion(
+     p_supported_version: *mut u32,
+ ) -> ash::vk::Result {
++    crate::client::install_panic_hook();
+     if p_supported_version.is_null() {
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }

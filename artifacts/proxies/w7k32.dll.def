@@ -1,5 +1,9 @@
 LIBRARY w7k32
 EXPORTS
+    GetLogicalDriveStringsW=kernel32.GetLogicalDriveStringsW
+    InitializeCriticalSectionAndSpinCount=kernel32.InitializeCriticalSectionAndSpinCount
+    SleepConditionVariableCS=kernel32.SleepConditionVariableCS
+    TerminateThread=kernel32.TerminateThread
     AcquireSRWLockExclusive=kernel32.AcquireSRWLockExclusive
     AcquireSRWLockShared=kernel32.AcquireSRWLockShared
     AddVectoredExceptionHandler=kernel32.AddVectoredExceptionHandler

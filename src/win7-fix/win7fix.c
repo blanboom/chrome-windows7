@@ -58,6 +58,7 @@ typedef long LONG;
 typedef struct { LONG left,top,right,bottom; } RECT;
 
 __declspec(dllimport) char* __stdcall GetCommandLineA(void);
+__declspec(dllimport) DWORD __stdcall GetEnvironmentVariableA(const char*,char*,DWORD);
 __declspec(dllimport) HMODULE __stdcall GetModuleHandleW(PCWSTR);
 __declspec(dllimport) void* __stdcall GetProcAddress(HMODULE,const char*);
 __declspec(dllimport) HANDLE __stdcall CreateThread(void*,SIZE_T,void*(__stdcall*)(void*),void*,DWORD,DWORD*);
@@ -208,7 +209,17 @@ __declspec(dllimport) DWORD __stdcall GetProcessId(HANDLE);
 __declspec(dllimport) DWORD __stdcall GetFileType(HANDLE);
 __declspec(dllimport) BOOL __stdcall PeekNamedPipe(HANDLE,void*,DWORD,DWORD*,DWORD*,DWORD*);
 __declspec(dllimport) BOOL __stdcall GetNamedPipeInfo(HANDLE,DWORD*,DWORD*,DWORD*,DWORD*);
+static int wf_debug_enabled(void){
+    static int v=-1;
+    if(v<0){
+        char b[8];
+        DWORD n=GetEnvironmentVariableA("CW7_DEBUG",b,sizeof(b));
+        v=(n>0&&b[0]=='1')?1:0;
+    }
+    return v;
+}
 static void logline(const char*tag,const char*name){
+    if(!wf_debug_enabled())return;
     unsigned short p[64];int i=0;const char*t="C:/w7logs/wf";
     while(*t){p[i++]=(unsigned short)(*t);t++;}
     {DWORD pid=GetCurrentProcessId();char pd[16];int pn=0;DWORD x2=pid;
@@ -778,6 +789,7 @@ typedef HMODULE (__stdcall *LLXW_t)(PCWSTR,HANDLE,DWORD);
 static LLW_t real_LLW;
 static LLXW_t real_LLXW;
 static void logmodname(const char*tag,PCWSTR nm,HMODULE r){
+    if(!wf_debug_enabled())return;
     char b[300];int n=0;
     const char*hh="0123456789abcdef";
     for(const char*p=tag;*p;p++)b[n++]=*p;
