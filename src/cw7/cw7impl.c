@@ -147,32 +147,58 @@ BOOL WINAPI cw7_SetDefaultDllDirectories(DWORD flags) {
     return TRUE;
 }
 
-/* Before KB2533623, Win7 rejects the search flags used by Skia and
-   Media Foundation. Resolve these OS components by absolute path only. */
+/* Before KB2533623, Win7 rejects the LOAD_LIBRARY_SEARCH_* flags used by
+   Skia, Media Foundation and Dawn (DynamicLib::OpenSystemLibrary loads
+   dxgi.dll/d3d11.dll with LOAD_LIBRARY_SEARCH_SYSTEM32 and fails with
+   ERROR_INVALID_PARAMETER). Fall back to the legacy loader, which still
+   searches the application directory - required so application-local
+   override dlls (e.g. DXVK) win - and then System32. */
+static BOOL cw7_has_path_sep(const WCHAR *s) {
+    while (*s) {
+        if (*s == L'\\' || *s == L'/')
+            return TRUE;
+        ++s;
+    }
+    return FALSE;
+}
+
 HMODULE WINAPI cw7_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
+    /* Dawn's d3d PlatformFunctions loads dxgi.dll/d3d11.dll with
+       LOAD_LIBRARY_SEARCH_SYSTEM32, which both fails outright on Win7 without
+       KB2533623 and - even where the KB exists - always resolves the Win7
+       system copy, which lacks CreateDXGIFactory2/DXGIGetDebugInterface1
+       (Win8+). When the application directory carries override copies (the
+       DXVK chain), prefer them; stock installs ship no such files, so the
+       system path is unchanged there. */
+    if (name && !file && cw7_on_win7() &&
+        (flags == LOAD_LIBRARY_SEARCH_SYSTEM32 || flags == LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) &&
+        !cw7_has_path_sep(name)) {
+        if (!lstrcmpiW(name, L"dxgi.dll") || !lstrcmpiW(name, L"d3d11.dll") ||
+            !lstrcmpiW(name, L"d3d12.dll")) {
+            WCHAR path[MAX_PATH];
+            DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+            while (len && path[len] != L'\\')
+                --len;
+            path[len + 1] = L'\0';
+            if (len + 1 + lstrlenW(name) < MAX_PATH) {
+                lstrcpyW(path + len + 1, name);
+                if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+                    HMODULE override_module =
+                        LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (override_module)
+                        return override_module;
+                }
+            }
+        }
+    }
+
     HMODULE module = LoadLibraryExW(name, file, flags);
     if (module || GetLastError() != ERROR_INVALID_PARAMETER || !name || file ||
         (flags != LOAD_LIBRARY_SEARCH_SYSTEM32 && flags != LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) ||
         !cw7_on_win7())
         return module;
 
-    WCHAR path[MAX_PATH];
-    UINT length = GetSystemDirectoryW(path, MAX_PATH);
-    if (!length || length + 2 >= MAX_PATH) {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return NULL;
-    }
-    path[length] = L'\\';
-    const WCHAR *components[] = {L"dwrite.dll", L"mf.dll", L"mfplat.dll", L"mfreadwrite.dll"};
-    for (unsigned i = 0; i < ARRAYSIZE(components); ++i) {
-        if (length + 2 + lstrlenW(components[i]) > MAX_PATH)
-            continue;
-        lstrcpyW(path + length + 1, components[i]);
-        if (!lstrcmpiW(name, components[i]) || !lstrcmpiW(name, path))
-            return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    }
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return NULL;
+    return LoadLibraryW(name);
 }
 
 /* LoadLibraryExA is the ANSI counterpart used by Dawn's DynamicLib.  Win7
