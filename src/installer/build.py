@@ -109,6 +109,7 @@ def stage(work, offline):
     patch_pa_mask = runpy.run_path(str(ROOT / "src/cw7/patch-pa-mask.py"))["patch_pa_mask"]
     patch_ua_platform = runpy.run_path(str(ROOT / "src/cw7/patch-ua-platform.py"))["patch_ua_platform"]
     patch_critsec_mod = runpy.run_path(str(ROOT / "src/cw7/patch-critsec-flags.py"))
+    patch_webgpu_luid = runpy.run_path(str(ROOT / "src/cw7/patch-webgpu-luid.py"))["patch"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
@@ -134,6 +135,9 @@ def stage(work, offline):
             # clamp to the Win10 fallback so Chrome stops depending on the
             # injected --user-agent bypass.
             patch_ua_platform(str(file))
+            # WebGPU hard-requires an ANGLE-D3D11 LUID on Windows; skip the
+            # chaining block so Vulkan/D3D11-DXVK enumeration can proceed.
+            file.write_bytes(patch_webgpu_luid(file.read_bytes(), str(file)))
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
