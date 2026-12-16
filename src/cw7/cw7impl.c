@@ -593,8 +593,12 @@ static int cw7_on_win7(void){
    longer needed: Chrome produces its native frozen "Windows NT 10.0" UA.
    OnDeviceAiDefaultEnabled is intentionally absent: it triggers a multi-GB
    on-device model download with no DirectML/D3D12 backing on Win7. */
+/* --ignore-gpu-blocklist is essential on Win7: Chromium 159's GPU blocklist
+   excludes pre-Win10 entirely, so without it the GPU process never even tries
+   hardware acceleration - on physical machines with fully working native
+   drivers just the same. It is a no-op where nothing is blocklisted. */
 static const WCHAR features[] =
-    L" --enable-features=NetworkServiceInProcess2";
+    L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
