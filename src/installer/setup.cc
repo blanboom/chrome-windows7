@@ -353,12 +353,14 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     // Common). System32 stays readable inside the sandbox, so mirror every
     // runtime shim there. version.dll is deliberately excluded: placing it in
     // System32 would hijack version.dll resolution system-wide.
-    // Remove legacy shim files from pre-v23 installs: the bcryptprimitives.dll
-    // stub shadowed the real system CNG library with only ProcessPrng exported,
-    // and the api-ms-*.dll copies are unreferenced since imports are rewritten
-    // to w7* names. Leftovers would keep interfering with module resolution.
+    // Remove legacy shim files from pre-v23 installs: the api-ms-*.dll copies
+    // are unreferenced since imports are rewritten to w7* names. Leftovers
+    // would keep interfering with module resolution. bcryptprimitives.dll is
+    // deliberately NOT removed: chrome_elf resolves ProcessPrng from it by
+    // module name at startup and int3-dies when it is absent; the shipped
+    // copy is the complete shim that forwards all six CNG getters to the
+    // real system library.
     for (auto dest : {stage, stage + L"\\" + kVersion}) {
-        DeleteFileW((dest + L"\\bcryptprimitives.dll").c_str());
         WIN32_FIND_DATAW legacy;
         HANDLE scan = FindFirstFileW((dest + L"\\api-ms-win-*.dll").c_str(), &legacy);
         if (scan != INVALID_HANDLE_VALUE) {
