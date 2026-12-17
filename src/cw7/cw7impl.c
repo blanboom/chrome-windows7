@@ -623,8 +623,17 @@ static int cw7_on_win7(void){
    excludes pre-Win10 entirely, so without it the GPU process never even tries
    hardware acceleration - on physical machines with fully working native
    drivers just the same. It is a no-op where nothing is blocklisted. */
+/* WebNN is verified working end-to-end on Win7 through Chromium's automatic
+   fallback chain: the ONNX Runtime backend fails without WinAppRuntime
+   (Win10+) and Chromium falls back to the portable LiteRT/TFLite backend,
+   which executes inference correctly (numerically verified on Win7). Both the
+   browser-side service binding (enable-features) and the Blink exposure
+   (enable-blink-features) are off-by-default and must be opted in. */
 static const WCHAR features[] =
-    L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
+    L" --enable-features=NetworkServiceInProcess2,WebMachineLearningNeuralNetwork"
+    L" --ignore-gpu-blocklist";
+static const WCHAR blink_features[] =
+    L" --enable-blink-features=MachineLearningNeuralNetwork";
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
@@ -699,6 +708,7 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // injected, so this compatibility layer must not add one.
     const WCHAR *defaults[] = {
         has_switch(cmd, L"enable-features") ? L"" : features,
+        has_switch(cmd, L"enable-blink-features") ? L"" : blink_features,
         has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
                 has_switch(cmd, L"use-webgpu-adapter")
             ? L""
