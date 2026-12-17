@@ -901,9 +901,12 @@ static const WCHAR features[] =
 /* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
    driver package asks us to spoof it. Physical Win7 GPU drivers keep their
    native ANGLE/D3D path instead of being forced onto software Vulkan. */
-static const WCHAR gpu_defaults[] =
+static const WCHAR gpu_gl_defaults[] =
     L" --use-gl=angle --use-angle=swiftshader-webgl"
-    L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader"
+    L" --enable-unsafe-swiftshader";
+static const WCHAR gpu_webgpu_swiftshader_defaults[] =
+    L" --use-webgpu-adapter=swiftshader --enable-unsafe-webgpu";
+static const WCHAR gpu_webgpu_plain_defaults[] =
     L" --enable-unsafe-webgpu";
 
 /* On Windows, content WebGPU only searches the D3D12 backend by default, which
@@ -964,18 +967,26 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     WCHAR *cmd = GetCommandLineW();
     (void)result;
     browser_args = cmd;
-    if (has_switch(cmd, L"type"))
-        return TRUE;
+    BOOL child = has_switch(cmd, L"type");
 
     // Keep Chrome's default user-data directory. App-Bound Encryption is
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
+    /* Suppress each switch group independently: chrome propagates only some
+       switches to child processes, so e.g. the gpu process carries use-angle
+       but still needs the WebGPU adapter flags injected locally. Child
+       processes get ONLY the WebGPU group: everything else either reaches
+       them through chrome's own switch propagation or is browser-only. */
+    BOOL mesh = cw7_gpu_mesh_swiftshader();
     const WCHAR *defaults[] = {
-        has_switch(cmd, L"enable-features") ? L"" : features,
-        has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
-                has_switch(cmd, L"use-webgpu-adapter")
+        child || has_switch(cmd, L"enable-features") ? L"" : features,
+        child || has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle")
             ? L""
-            : (cw7_gpu_mesh_swiftshader() ? gpu_defaults : webgpu_d3d11_defaults),
+            : (mesh ? gpu_gl_defaults : L""),
+        has_switch(cmd, L"use-webgpu-adapter")
+            ? L""
+            : (mesh ? gpu_webgpu_swiftshader_defaults
+                    : webgpu_d3d11_defaults),
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
