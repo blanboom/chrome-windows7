@@ -898,11 +898,12 @@ static int cw7_on_win7(void){
    drivers just the same. It is a no-op where nothing is blocklisted. */
 static const WCHAR features[] =
     L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
-/* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
-   driver package asks us to spoof it. Physical Win7 GPU drivers keep their
-   native ANGLE/D3D path instead of being forced onto software Vulkan. */
+/* In gpu-mesh environments, route ANGLE through its Vulkan backend: the mesh
+   ICD presents a remote hardware Vulkan device, and QEMU guests have no
+   D3D11 for ANGLE's default backend. Physical Win7 GPU drivers keep their
+   native ANGLE/D3D path instead of being forced onto Vulkan. */
 static const WCHAR gpu_gl_defaults[] =
-    L" --use-gl=angle --use-angle=swiftshader-webgl"
+    L" --use-gl=angle --use-angle=vulkan"
     L" --enable-unsafe-swiftshader";
 static const WCHAR gpu_webgpu_swiftshader_defaults[] =
     L" --use-webgpu-adapter=swiftshader --enable-unsafe-webgpu";
