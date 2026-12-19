@@ -1,56 +1,49 @@
 """Patch chrome.dll's User-Agent Client Hints GetPlatformVersion() so Win7/8/8.1
 fall back to reporting platform version "10.0.0" instead of hitting NOTREACHED.
 
-Chrome 159's version-enum switch only accepts enum >= 7 (Win10); smaller enums
-(Win7=4) wrap past the unsigned compare and jump into int3/ud2. The injected
---user-agent in w7k32 used to bypass this whole code path; this patch fixes the
-root cause so the injection is no longer needed.
+Chrome's version-enum switch only accepts enum >= 7 (Win10); smaller enums
+(Win7=4) wrap past the unsigned compare and jump into int3/ud2. This patch
+clamps the enum to a minimum of 7 before the same indexing, preserving Win10+
+behavior exactly.
 
-159.0.8154.108 site (file offset 0x1ae2678, 18 bytes):
-    mov rdx, rax          ; version enum returned in eax
-    add eax, -7
-    cmp eax, 6
-    jae  +0x1aa           ; -> NOTREACHED for enum < 7
-    add edx, -6           ; table index
-Replacement clamps enum to a minimum of 7 before the same indexing, preserving
-Win10+ behavior exactly:
-    mov rdx, rax
-    cmp edx, 7
-    jae  +3               ; enum already >= 7: skip clamp
-    push 7
-    pop rdx
-    add edx, -6
-    nop x4
+Version-resilient scan: the 14-byte site shape is stable across 159/160
+(only the jae displacement differs, and it is not part of the patched bytes):
+    mov rdx, rax ; add eax,-7 ; cmp eax,6 ; jae +X ; add edx,-6
+Replacement (exactly 14 bytes) clamps edx to >= 7 then falls into the same
+add edx,-6 table indexing.
 """
 import sys
 
-SITE = 0x1AE2678  # file offset in 159.0.8154.108 chrome.dll
-ORIG = bytes.fromhex("4889c283c0f983f8060f83aa01000083c2fa")
+ORIG = bytes.fromhex("4889c283c0f983f806735283c2fa")
+# 159's near-jump flavor: same semantics, 18-byte site
+ORIG159 = bytes.fromhex("4889c283c0f983f8060f83aa01000083c2fa")
+
 NEW = bytes.fromhex("4889c2"      # mov rdx, rax
                     "83fa07"      # cmp edx, 7
                     "7303"        # jae +3 (skip clamp)
                     "6a07"        # push 7
                     "5a"          # pop rdx
-                    "83c2fa"      # add edx, -6
-                    + "90" * 4)
-assert len(ORIG) == len(NEW) == 18
+                    "83c2fa")     # add edx, -6
+NEW159 = bytes.fromhex("4889c2" "83fa07" "7303" "6a07" "5a" "83c2fa" + "90" * 4)
 
 def patch_ua_platform(path):
-    with open(path, "r+b") as file:
-        data = bytearray(file.read())
-    current = bytes(data[SITE:SITE + len(ORIG)])
-    if current == NEW:
-        print(f"{path}: ua platform already patched")
-        return 0
-    if current != ORIG:
-        raise ValueError(
-            f"Unexpected chrome.dll code at {SITE:#x}: {current.hex()} "
-            "(version-specific patch)")
-    data[SITE:SITE + len(NEW)] = NEW
-    with open(path, "wb") as file:
-        file.write(data)
-    print(f"{path}: ua platform fallback patched at {SITE:#x}")
-    return 1
+    data = bytearray(open(path, 'rb').read())
+    count = 0
+    for orig, new in ((ORIG, NEW), (ORIG159, NEW159)):
+        i = 0
+        while True:
+            j = bytes(data).find(orig, i)
+            if j < 0:
+                break
+            data[j:j+len(orig)] = new
+            count += 1
+            print('%s: patched ua platform at file offset 0x%x' % (path, j))
+            i = j + 1
+    if count:
+        open(path, 'wb').write(bytes(data))
+    else:
+        raise RuntimeError('%s: ua platform site not found' % path)
 
-if __name__ == "__main__":
-    sys.exit(0 if patch_ua_platform(sys.argv[1]) else 1)
+if __name__ == '__main__':
+    patch_ua_platform(sys.argv[1])
+    print('patched ua platform in', sys.argv[1])
