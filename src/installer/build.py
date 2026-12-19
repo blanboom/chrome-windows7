@@ -28,9 +28,12 @@ WINDRES = "windres" if ON_WINDOWS else "x86_64-w64-mingw32-windres"
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-VERSION = "159.0.8154.108"
-OFFLINE_SHA256 = "1f4dd03f4cbf51fa6955672683416bcbf8a322f3d9223d27bb107244eb72451e"
-REVISION = "bc287c876c84be24b80a1d214a07e4203a9843c8"
+VERSION = "159.0.8154.113"
+# chrome-for-testing win64 zip (Google stopped serving the retail offline
+# installer at the old dl.google.com URL; the MSI/omaha channels still lag
+# behind this stable release).
+OFFLINE_SHA256 = "48e4a487b3f4e82d0b8ec5e1dff367f069857431c72bccfad158cdab8dabe437"
+REVISION = "refs/tags/159.0.8154.113"
 SOURCE = f"https://chromium.googlesource.com/chromium/src/+/{REVISION}/"
 MINI = Path("chrome/installer/mini_installer")
 
@@ -94,14 +97,30 @@ def stage(work, offline):
         if hashlib.file_digest(file, "sha256").hexdigest() != OFFLINE_SHA256:
             raise ValueError(f"Expected Google's standalone Chrome {VERSION} x64 installer")
 
-    # Only extract the browser from the offline bundle. No setup process runs.
-    inner = f"{VERSION}_chrome_installer.exe"
-    for args in (["x", offline, "updater.7z"], ["e", "updater.7z", "-r", inner],
-                 ["x", inner, "chrome.7z"], ["x", "chrome.7z"]):
-        subprocess.run(["7z", *args], cwd=work, check=True)
-
     app = work / "Chrome-bin"
-    version = app / VERSION
+    if offline.read_bytes()[:2] == b"PK":
+        # Chrome for Testing zip: flat chrome-win64/ tree. Restructure into
+        # the retail layout (version dir next to the stub exes).
+        import zipfile
+        zipfile.ZipFile(offline).extractall(work / "cft")
+        flat = work / "cft" / "chrome-win64"
+        app.mkdir()
+        for name in ("chrome.exe", "chrome_proxy.exe"):
+            shutil.move(str(flat / name), app / name)
+        version = app / VERSION
+        shutil.move(str(flat), version)
+        for junk in ("setup.exe", "ABOUT", "First Run", "os_update_handler.exe"):
+            (version / junk).unlink(missing_ok=True)
+        if (version / "os_update_handler.exe").exists():
+            raise ValueError("os_update_handler still present")
+    else:
+        # Only extract the browser from the offline bundle. No setup process runs.
+        inner = f"{VERSION}_chrome_installer.exe"
+        for args in (["x", offline, "updater.7z"], ["e", "updater.7z", "-r", inner],
+                     ["x", inner, "chrome.7z"], ["x", "chrome.7z"]):
+            subprocess.run(["7z", *args], cwd=work, check=True)
+
+        version = app / VERSION
     (version / "os_update_handler.exe").unlink(missing_ok=True)
     patch_pe = runpy.run_path(str(ROOT / "src/cw7/patch-pe-version.py"))["patch_pe"]
     patch_imports = runpy.run_path(str(ROOT / "src/cw7/patch-module-names.py"))["patch"]
