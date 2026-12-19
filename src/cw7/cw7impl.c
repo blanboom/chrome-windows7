@@ -231,13 +231,13 @@ static DWORD WINAPI cw7_webnn_patch_thread(void *unused) {
     }
     if (!lo || !hi || hi <= lo)
         return 0;
-    /* Fast path for the shipped build: chrome.dll 159.0.8154.108 keeps the
-       feature name at rva 0x10bfca50 and the Feature object at rva
-       0x10be2cf0. Validate the layout signature before trusting it; any
+    /* Fast path for the shipped build: chrome.dll 159.0.8154.113 keeps the
+       feature name at rva 0x10c08cd0 and the Feature object at rva
+       0x10c08cf0. Validate the layout signature before trusting it; any
        mismatch falls back to the full scan so other versions still work. */
     static const char needle2[] = "WebMachineLearningNeuralNetwork";
-    const unsigned char *fstr = base + 0x10bfca50;
-    const unsigned char *fobj = base + 0x10bfca70;
+    const unsigned char *fstr = base + 0x10c08cd0;
+    const unsigned char *fobj = base + 0x10c08cf0;
     int fast_ok = 1;
     int bad_i = -1;
     for (int i = 0; i < (int)(sizeof(needle2) - 1); ++i)
@@ -931,6 +931,12 @@ static BOOL cw7_gpu_mesh_swiftshader(void) {
     DWORD n = GetEnvironmentVariableW(L"VKREMOTE_SPOOF_SWIFTSHADER", value, 16);
     if (n && n < 16 && value[0] != L'0')
         return TRUE;
+    /* Test-only override: emulate a physical machine (no gpu-mesh injection)
+       while leaving the mesh driver itself operational underneath, which is
+       how the D3D11/DXVK stack is validated in the emulator. */
+    n = GetEnvironmentVariableW(L"CW7_SIMULATE_REALMACHINE", value, 16);
+    if (n && n < 16 && value[0] != L'0')
+        return FALSE;
     /* The gpu-mesh driver package records its server endpoint system-wide.
        Processes launched from an existing shell do not reliably inherit a
        machine environment variable, so use the driver configuration itself as
