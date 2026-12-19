@@ -86,7 +86,16 @@ def patch(path):
                     end = bytes(data).index(b'\x00', off)
                     name = bytes(data[off:end])
                 nl = name.lower()
-                if nl in proxies:
+                rep = proxies.get(nl)
+                if rep is None and nl.startswith(b'api-ms-win-'):
+                    # Unmapped api-set contracts name functions that already
+                    # live in Win7's kernel32 (the api-set scheme is just a
+                    # versioned alias layer); resolve them there directly.
+                    # Contracts needing genuine Win8+ implementations stay
+                    # covered by the explicit PROXY entries above.
+                    rep = b'kernel32.dll'
+                    proxies[nl] = rep
+                if rep is not None and len(rep) <= len(name):
                     offsets.append((pe.get_offset_from_rva(name_rva), nl, len(name)))
     pe.close()
     if not offsets:
