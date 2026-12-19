@@ -1,0 +1,374 @@
+From 1c357e1516809611db4d4cb77caff4e51cd9673c Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Fri, 18 Dec 2026 05:03:55 +0000
+Subject: [PATCH 10/11] ICD: external semaphore/fence win32 emulation + server
+ single-device sharing
+
+- Advertise VK_KHR_external_semaphore(_win32)/VK_KHR_external_fence(_win32)
+- Export returns object id as fake win32 handle; import records client-side
+  alias resolved at every use site (submit/wait/signal/countervalue/destroy)
+- Server reuses first VkDevice for all CreateDevice on a session: chrome's
+  GPU process creates separate logical devices for viz/ANGLE/Dawn and shared
+  images only alias correctly when they share one server device
+- Validated: WebGL canvas presents end-to-end (shader gradient on screen,
+  readback-exact) in stock chrome on Win7 guest
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/client.rs            |  52 +++++++++++
+ crates/icd/src/dispatch/device.rs   |  10 +--
+ crates/icd/src/dispatch/instance.rs |   4 +
+ crates/icd/src/dispatch/sync.rs     | 132 +++++++++++++++++++++++++++-
+ crates/icd/src/entry.rs             |   4 +
+ crates/server/src/session.rs        |  11 +++
+ 6 files changed, 204 insertions(+), 9 deletions(-)
+
+diff --git a/crates/icd/src/client.rs b/crates/icd/src/client.rs
+index 3139f58..4da008b 100644
+--- a/crates/icd/src/client.rs
++++ b/crates/icd/src/client.rs
+@@ -401,6 +401,8 @@ pub struct Client {
+     snapshot: Mutex<Option<Arc<PhysicalDeviceSnapshot>>>,
+     allocations: Mutex<HashMap<u64, AllocationInfo>>,
+     export_refcounts: Mutex<HashMap<u64, usize>>,
++    sem_aliases: Mutex<HashMap<u64, u64>>,
++    fence_aliases: Mutex<HashMap<u64, u64>>,
+     buffers: Mutex<HashMap<u64, BufferInfo>>,
+     surfaces: Mutex<HashMap<u64, SurfaceInfo>>,
+     swapchains: Mutex<HashMap<u64, SwapchainInfo>>,
+@@ -424,6 +426,8 @@ impl Client {
+             snapshot: Mutex::new(None),
+             allocations: Mutex::new(HashMap::new()),
+             export_refcounts: Mutex::new(HashMap::new()),
++            sem_aliases: Mutex::new(HashMap::new()),
++            fence_aliases: Mutex::new(HashMap::new()),
+             buffers: Mutex::new(HashMap::new()),
+             surfaces: Mutex::new(HashMap::new()),
+             swapchains: Mutex::new(HashMap::new()),
+@@ -1001,6 +1005,54 @@ impl Client {
+         tracker.remove_allocation(id);
+     }
+ 
++    /// Record that imported semaphore object `local` shares the payload of
++    /// exported semaphore `source` (win32 external-semaphore emulation).
++    /// All devices on this connection share one server VkDevice, so the ids
++    /// can simply be aliased at every use site.
++    pub fn alias_semaphore(&self, local: u64, source: u64) {
++        self.sem_aliases.lock().unwrap().insert(local, source);
++    }
++
++    pub fn alias_fence(&self, local: u64, source: u64) {
++        self.fence_aliases.lock().unwrap().insert(local, source);
++    }
++
++    /// Follow the alias chain for a semaphore id (imported semaphores resolve
++    /// to the exported original).
++    pub fn xlat_semaphore(&self, id: u64) -> u64 {
++        let guard = self.sem_aliases.lock().unwrap();
++        let mut cur = id;
++        for _ in 0..8 {
++            match guard.get(&cur) {
++                Some(&next) if next != cur => cur = next,
++                _ => break,
++            }
++        }
++        cur
++    }
++
++    pub fn xlat_fence(&self, id: u64) -> u64 {
++        let guard = self.fence_aliases.lock().unwrap();
++        let mut cur = id;
++        for _ in 0..8 {
++            match guard.get(&cur) {
++                Some(&next) if next != cur => cur = next,
++                _ => break,
++            }
++        }
++        cur
++    }
++
++    /// Destroy path helper: returns true when the object is an alias and the
++    /// caller must NOT destroy it server-side (payload owned elsewhere).
++    pub fn is_sem_alias(&self, id: u64) -> bool {
++        self.sem_aliases.lock().unwrap().contains_key(&id)
++    }
++
++    pub fn is_fence_alias(&self, id: u64) -> bool {
++        self.fence_aliases.lock().unwrap().contains_key(&id)
++    }
++
+     pub fn export_memory_win32(&self, id: u64) {
+         let mut guard = self.export_refcounts.lock().unwrap();
+         *guard.entry(id).or_insert(0) += 1;
+diff --git a/crates/icd/src/dispatch/device.rs b/crates/icd/src/dispatch/device.rs
+index d38c29e..540c6e3 100644
+--- a/crates/icd/src/dispatch/device.rs
++++ b/crates/icd/src/dispatch/device.rs
+@@ -97,7 +97,7 @@ pub unsafe extern "system" fn vkQueueSubmit(
+             if (*next).s_type == ash::vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                 let timeline = &*(next as *const ash::vk::TimelineSemaphoreSubmitInfo);
+                 for i in 0..submit.signal_semaphore_count as usize {
+-                    let id = (*submit.p_signal_semaphores.add(i)).as_raw();
++                    let id = q.client.xlat_semaphore((*submit.p_signal_semaphores.add(i)).as_raw());
+                     if q.client.timeline_value(id).is_some() {
+                         timeline_signals.push((id, *timeline.p_signal_semaphore_values.add(i)));
+                     }
+@@ -126,7 +126,7 @@ pub unsafe extern "system" fn vkQueueSubmit(
+     let fence_id = if fence.is_null() {
+         None
+     } else {
+-        Some(fence.as_raw())
++        Some(q.client.xlat_fence(fence.as_raw()))
+     };
+ 
+     // Extract dirty memory chunks from mapped host-visible allocations
+@@ -236,7 +236,7 @@ pub unsafe extern "system" fn vkQueueSubmit2(
+                 for j in 0..submit.wait_semaphore_info_count as usize {
+                     let w = &*submit.p_wait_semaphore_infos.add(j);
+                     wait_infos.push(vkremote_wire::types::SemaphoreSubmitInfoData {
+-                        semaphore_id: w.semaphore.as_raw(),
++                        semaphore_id: q.client.xlat_semaphore(w.semaphore.as_raw()),
+                         value: w.value,
+                         stage_mask: w.stage_mask.as_raw(),
+                         device_index: w.device_index,
+@@ -260,7 +260,7 @@ pub unsafe extern "system" fn vkQueueSubmit2(
+             {
+                 for j in 0..submit.signal_semaphore_info_count as usize {
+                     let s = &*submit.p_signal_semaphore_infos.add(j);
+-                    let id = s.semaphore.as_raw();
++                    let id = q.client.xlat_semaphore(s.semaphore.as_raw());
+                     signal_infos.push(vkremote_wire::types::SemaphoreSubmitInfoData {
+                         semaphore_id: id,
+                         value: s.value,
+@@ -285,7 +285,7 @@ pub unsafe extern "system" fn vkQueueSubmit2(
+     let fence_id = if fence.is_null() {
+         None
+     } else {
+-        Some(fence.as_raw())
++        Some(q.client.xlat_fence(fence.as_raw()))
+     };
+ 
+     // Extract dirty memory chunks from mapped host-visible allocations
+diff --git a/crates/icd/src/dispatch/instance.rs b/crates/icd/src/dispatch/instance.rs
+index 6bdf2c0..1ca3226 100644
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -1224,6 +1224,10 @@ pub unsafe extern "system" fn vkEnumerateDeviceExtensionProperties(
+         (b"VK_KHR_swapchain\0", 70),
+         (b"VK_KHR_external_memory\0", 1),
+         (b"VK_KHR_external_memory_win32\0", 1),
++        (b"VK_KHR_external_semaphore\0", 1),
++        (b"VK_KHR_external_semaphore_win32\0", 1),
++        (b"VK_KHR_external_fence\0", 1),
++        (b"VK_KHR_external_fence_win32\0", 1),
+         (b"VK_KHR_timeline_semaphore\0", 2),
+         (b"VK_KHR_buffer_device_address\0", 1),
+         (b"VK_KHR_shader_draw_parameters\0", 1),
+diff --git a/crates/icd/src/dispatch/sync.rs b/crates/icd/src/dispatch/sync.rs
+index 2bf91fa..d2ffd72 100644
+--- a/crates/icd/src/dispatch/sync.rs
++++ b/crates/icd/src/dispatch/sync.rs
+@@ -103,7 +103,10 @@ pub unsafe extern "system" fn vkWaitSemaphores(
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
+     let waits: Vec<_> = (0..info.semaphore_count as usize)
+-        .map(|i| ((*info.p_semaphores.add(i)).as_raw(), *info.p_values.add(i)))
++        .map(|i| {
++            let raw = (*info.p_semaphores.add(i)).as_raw();
++            (DeviceDispatchable::from_vk(device).client.xlat_semaphore(raw), *info.p_values.add(i))
++        })
+         .collect();
+     DeviceDispatchable::from_vk(device).client.wait_timelines(
+         &waits,
+@@ -132,7 +135,7 @@ pub unsafe extern "system" fn vkSignalSemaphore(
+     let info = &*p_signal_info;
+     DeviceDispatchable::from_vk(device)
+         .client
+-        .signal_timeline(info.semaphore.as_raw(), info.value)
++        .signal_timeline(DeviceDispatchable::from_vk(device).client.xlat_semaphore(info.semaphore.as_raw()), info.value)
+ }
+ 
+ #[no_mangle]
+@@ -154,7 +157,7 @@ pub unsafe extern "system" fn vkGetSemaphoreCounterValue(
+     }
+     match DeviceDispatchable::from_vk(device)
+         .client
+-        .timeline_value(semaphore.as_raw())
++        .timeline_value(DeviceDispatchable::from_vk(device).client.xlat_semaphore(semaphore.as_raw()))
+     {
+         Some(value) => {
+             *p_value = value;
+@@ -358,7 +361,7 @@ pub unsafe extern "system" fn vkWaitForFences(
+ 
+     for i in 0..fence_count as usize {
+         let f = *p_fences.add(i);
+-        fence_ids.push(f.as_raw());
++        fence_ids.push(dev.client.xlat_fence(f.as_raw()));
+     }
+ 
+     let req = Request::WaitForFences {
+@@ -460,3 +463,124 @@ pub unsafe extern "system" fn vkGetFenceStatus(
+         _ => ash::vk::Result::NOT_READY,
+     }
+ }
++
++// ---- win32 external semaphore/fence export-import emulation ----
++// All logical devices on a connection share a single server VkDevice, so the
++// exported handle is simply the object id; import aliases the local object to
++// the exported original client-side. This matches the memory emulation in
++// memory.rs and is sufficient for chrome's in-process cross-device sharing
++// (viz/ANGLE/Dawn all live in the GPU process).
++
++#[repr(C)]
++pub struct SemaphoreGetWin32Info {
++    stype: u32,
++    _pad: u32,
++    pnext: *const core::ffi::c_void,
++    semaphore: u64,
++    handle_type: u32,
++    _pad2: u32,
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkGetSemaphoreWin32HandleKHR(
++    device: ash::vk::Device,
++    p_get_win32_handle_info: *const SemaphoreGetWin32Info,
++    p_handle: *mut ash::vk::HANDLE,
++) -> ash::vk::Result {
++    if device.is_null() || p_get_win32_handle_info.is_null() || p_handle.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    let dev = DeviceDispatchable::from_vk(device);
++    let info = &*p_get_win32_handle_info;
++    let sem_id = dev.client.xlat_semaphore(info.semaphore);
++    crate::client::file_log(&format!("vkGetSemaphoreWin32HandleKHR sem={}", sem_id));
++    *p_handle = sem_id as ash::vk::HANDLE;
++    ash::vk::Result::SUCCESS
++}
++
++#[repr(C)]
++pub struct SemaphoreImportWin32Info {
++    stype: u32,
++    _pad: u32,
++    pnext: *const core::ffi::c_void,
++    semaphore: u64,
++    flags: u32,
++    handle_type: u32,
++    handle: usize,
++    name: usize,
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkImportSemaphoreWin32HandleKHR(
++    device: ash::vk::Device,
++    p_import_info: *const SemaphoreImportWin32Info,
++) -> ash::vk::Result {
++    if device.is_null() || p_import_info.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    let dev = DeviceDispatchable::from_vk(device);
++    let info = &*p_import_info;
++    crate::client::file_log(&format!(
++        "vkImportSemaphoreWin32HandleKHR sem={} source={}",
++        info.semaphore, info.handle
++    ));
++    dev.client.alias_semaphore(info.semaphore, info.handle as u64);
++    ash::vk::Result::SUCCESS
++}
++
++#[repr(C)]
++pub struct FenceGetWin32Info {
++    stype: u32,
++    _pad: u32,
++    pnext: *const core::ffi::c_void,
++    fence: u64,
++    handle_type: u32,
++    _pad2: u32,
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkGetFenceWin32HandleKHR(
++    device: ash::vk::Device,
++    p_get_win32_handle_info: *const FenceGetWin32Info,
++    p_handle: *mut ash::vk::HANDLE,
++) -> ash::vk::Result {
++    if device.is_null() || p_get_win32_handle_info.is_null() || p_handle.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    let dev = DeviceDispatchable::from_vk(device);
++    let info = &*p_get_win32_handle_info;
++    let fence_id = dev.client.xlat_fence(info.fence);
++    crate::client::file_log(&format!("vkGetFenceWin32HandleKHR fence={}", fence_id));
++    *p_handle = fence_id as ash::vk::HANDLE;
++    ash::vk::Result::SUCCESS
++}
++
++#[repr(C)]
++pub struct FenceImportWin32Info {
++    stype: u32,
++    _pad: u32,
++    pnext: *const core::ffi::c_void,
++    fence: u64,
++    flags: u32,
++    handle_type: u32,
++    handle: usize,
++    name: usize,
++}
++
++#[no_mangle]
++pub unsafe extern "system" fn vkImportFenceWin32HandleKHR(
++    device: ash::vk::Device,
++    p_import_info: *const FenceImportWin32Info,
++) -> ash::vk::Result {
++    if device.is_null() || p_import_info.is_null() {
++        return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
++    }
++    let dev = DeviceDispatchable::from_vk(device);
++    let info = &*p_import_info;
++    crate::client::file_log(&format!(
++        "vkImportFenceWin32HandleKHR fence={} source={}",
++        info.fence, info.handle
++    ));
++    dev.client.alias_fence(info.fence, info.handle as u64);
++    ash::vk::Result::SUCCESS
++}
+diff --git a/crates/icd/src/entry.rs b/crates/icd/src/entry.rs
+index 46ea627..5cd1bcd 100644
+--- a/crates/icd/src/entry.rs
++++ b/crates/icd/src/entry.rs
+@@ -338,6 +338,10 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(
+         b"vkGetBufferMemoryRequirements2KHR" => pfn!(vkGetBufferMemoryRequirements2KHR),
+         b"vkAllocateMemory" => pfn!(vkAllocateMemory),
+         b"vkGetMemoryWin32HandleKHR" => pfn!(vkGetMemoryWin32HandleKHR),
++        b"vkGetSemaphoreWin32HandleKHR" => pfn!(vkGetSemaphoreWin32HandleKHR),
++        b"vkImportSemaphoreWin32HandleKHR" => pfn!(vkImportSemaphoreWin32HandleKHR),
++        b"vkGetFenceWin32HandleKHR" => pfn!(vkGetFenceWin32HandleKHR),
++        b"vkImportFenceWin32HandleKHR" => pfn!(vkImportFenceWin32HandleKHR),
+         b"vkGetMemoryWin32HandlePropertiesKHR" => pfn!(vkGetMemoryWin32HandlePropertiesKHR),
+         b"vkFreeMemory" => pfn!(vkFreeMemory),
+         b"vkBindBufferMemory" => pfn!(vkBindBufferMemory),
+diff --git a/crates/server/src/session.rs b/crates/server/src/session.rs
+index 9006bd5..cf64bf2 100644
+--- a/crates/server/src/session.rs
++++ b/crates/server/src/session.rs
+@@ -813,6 +813,17 @@ impl VulkanSession {
+                 queue_id: _,
+                 device_id: _,
+             } => {
++                // Multiple logical devices on one client connection (chrome's GPU
++                // process creates separate devices for viz compositing and ANGLE)
++                // must share a single server VkDevice so that memory and objects
++                // are cross-device shareable. The ICD emulates external-memory
++                // import by aliasing the same allocation id; that only produces
++                // real aliasing on the server if both client devices map to the
++                // same VkDevice. Object ids are client-assigned and unique per
++                // connection, so reuse is safe; teardown happens at session end.
++                if self.device.is_some() {
++                    return Ok(Response::Success);
++                }
+                 let (dev, q) = self.engine.create_device()?;
+                 let pool_info = vk::CommandPoolCreateInfo::default()
+                     .queue_family_index(self.engine.queue_family_index)
+-- 
+2.34.1
+

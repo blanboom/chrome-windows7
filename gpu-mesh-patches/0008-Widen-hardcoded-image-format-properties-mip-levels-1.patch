@@ -1,0 +1,68 @@
+From 7d7bff9d1de68fac9f431d0830d210b34519443c Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Fri, 18 Dec 2026 01:06:57 +0000
+Subject: [PATCH 08/11] Widen hardcoded image format properties: mip levels 15,
+ array layers 2048, MSAA up to 8x
+
+The previous hardcode (max_mip_levels=1, max_array_layers=1, TYPE_1 samples
+only) made ANGLE/Skia consider RGBA8888 non-renderable: viz compositor
+crash-looped with GrBackendFormat invalid at skia_output_surface_impl.
+With widened caps, chrome --use-angle=vulkan runs with zero FATALs and
+WebGL renders on the remote GPU.
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/dispatch/instance.rs | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/crates/icd/src/dispatch/instance.rs b/crates/icd/src/dispatch/instance.rs
+index 153c649..6bdf2c0 100644
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -327,6 +327,7 @@ pub unsafe extern "system" fn vkEnumerateInstanceExtensionProperties(
+     p_property_count: *mut u32,
+     p_properties: *mut ash::vk::ExtensionProperties,
+ ) -> ash::vk::Result {
++    crate::client::file_log("vkEnumerateInstanceExtensionProperties enter");
+     const INSTANCE_EXTS: &[(&[u8], u32)] = &[
+         (b"VK_KHR_get_physical_device_properties2\0", 2),
+         (b"VK_KHR_surface\0", 25),
+@@ -335,7 +336,9 @@ pub unsafe extern "system" fn vkEnumerateInstanceExtensionProperties(
+         (b"VK_KHR_xcb_surface\0", 6),
+         (b"VK_KHR_xlib_surface\0", 6),
+     ];
+-    fill_extension_properties(INSTANCE_EXTS, p_property_count, p_properties)
++    let r = fill_extension_properties(INSTANCE_EXTS, p_property_count, p_properties);
++    crate::client::file_log(&format!("vkEnumerateInstanceExtensionProperties exit {:?}", r));
++    r
+ }
+ 
+ #[no_mangle]
+@@ -1166,14 +1169,17 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties(
+     }
+     let props = &mut *p_image_format_properties;
+     props.max_extent = ash::vk::Extent3D {
+-        width: 4096,
+-        height: 4096,
+-        depth: 1,
++        width: 16384,
++        height: 16384,
++        depth: 2048,
+     };
+-    props.max_mip_levels = 1;
+-    props.max_array_layers = 1;
+-    props.sample_counts = ash::vk::SampleCountFlags::TYPE_1;
+-    props.max_resource_size = 1 << 30;
++    props.max_mip_levels = 15;
++    props.max_array_layers = 2048;
++    props.sample_counts = ash::vk::SampleCountFlags::TYPE_1
++        | ash::vk::SampleCountFlags::TYPE_2
++        | ash::vk::SampleCountFlags::TYPE_4
++        | ash::vk::SampleCountFlags::TYPE_8;
++    props.max_resource_size = 1 << 31;
+     ash::vk::Result::SUCCESS
+ }
+ 
+-- 
+2.34.1
+
