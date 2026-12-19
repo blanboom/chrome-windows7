@@ -905,8 +905,14 @@ static const WCHAR features[] =
 static const WCHAR gpu_gl_defaults[] =
     L" --use-gl=angle --use-angle=vulkan"
     L" --enable-unsafe-swiftshader";
+/* Mesh environments use Dawn's OpenGLES backend: it renders through ANGLE,
+   which the gl defaults already route onto the mesh Vulkan device, so WebGPU
+   content ends up hardware-accelerated without needing Dawn's Vulkan backend.
+   The swiftshader adapter value is not usable here: it forces the fallback
+   (CPU-type) adapter, and the fallback-adapter canvas copy path does not
+   composite in practice (verified with both mesh and real SwiftShader). */
 static const WCHAR gpu_webgpu_swiftshader_defaults[] =
-    L" --use-webgpu-adapter=swiftshader --enable-unsafe-webgpu";
+    L" --use-webgpu-adapter=opengles --enable-unsafe-webgpu";
 static const WCHAR gpu_webgpu_plain_defaults[] =
     L" --enable-unsafe-webgpu";
 
