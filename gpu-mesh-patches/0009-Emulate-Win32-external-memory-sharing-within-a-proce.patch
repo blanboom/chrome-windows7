@@ -1,0 +1,149 @@
+From 56366cec4e4fe0d7e472f782281957ddf3506406 Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Fri, 18 Dec 2026 01:25:31 +0000
+Subject: [PATCH 09/11] Emulate Win32 external memory sharing within a process
+
+ANGLE shared images import memory exported from another context in the
+same GPU process. The imported allocation now reuses the exporter's
+server-side memory object (id doubles as the win32 handle) instead of
+allocating fresh unrelated memory, with refcounted destruction.
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/client.rs          | 23 +++++++++++++
+ crates/icd/src/dispatch/memory.rs | 57 +++++++++++++++++++++++--------
+ 2 files changed, 66 insertions(+), 14 deletions(-)
+
+diff --git a/crates/icd/src/client.rs b/crates/icd/src/client.rs
+index c78c2dc..3139f58 100644
+--- a/crates/icd/src/client.rs
++++ b/crates/icd/src/client.rs
+@@ -400,6 +400,7 @@ pub struct Client {
+     next_id: AtomicU64,
+     snapshot: Mutex<Option<Arc<PhysicalDeviceSnapshot>>>,
+     allocations: Mutex<HashMap<u64, AllocationInfo>>,
++    export_refcounts: Mutex<HashMap<u64, usize>>,
+     buffers: Mutex<HashMap<u64, BufferInfo>>,
+     surfaces: Mutex<HashMap<u64, SurfaceInfo>>,
+     swapchains: Mutex<HashMap<u64, SwapchainInfo>>,
+@@ -422,6 +423,7 @@ impl Client {
+             next_id: AtomicU64::new(1),
+             snapshot: Mutex::new(None),
+             allocations: Mutex::new(HashMap::new()),
++            export_refcounts: Mutex::new(HashMap::new()),
+             buffers: Mutex::new(HashMap::new()),
+             surfaces: Mutex::new(HashMap::new()),
+             swapchains: Mutex::new(HashMap::new()),
+@@ -999,6 +1001,27 @@ impl Client {
+         tracker.remove_allocation(id);
+     }
+ 
++    pub fn export_memory_win32(&self, id: u64) {
++        let mut guard = self.export_refcounts.lock().unwrap();
++        *guard.entry(id).or_insert(0) += 1;
++    }
++
++    pub fn allocation_exists(&self, id: u64) -> bool {
++        self.allocations.lock().unwrap().contains_key(&id)
++    }
++
++    /// Returns true when the memory object should survive the free (still exported/imported).
++    pub fn release_memory_ref(&self, id: u64) -> bool {
++        let mut guard = self.export_refcounts.lock().unwrap();
++        if let Some(n) = guard.get_mut(&id) {
++            if *n > 0 {
++                *n -= 1;
++                return true;
++            }
++        }
++        false
++    }
++
+     pub fn map_memory(&self, id: u64, offset: u64, size: u64) -> Result<*mut u8, ash::vk::Result> {
+         let mut guard = self.allocations.lock().unwrap();
+         let alloc = guard
+diff --git a/crates/icd/src/dispatch/memory.rs b/crates/icd/src/dispatch/memory.rs
+index 36a747d..b0a1041 100644
+--- a/crates/icd/src/dispatch/memory.rs
++++ b/crates/icd/src/dispatch/memory.rs
+@@ -146,6 +146,38 @@ pub unsafe extern "system" fn vkAllocateMemory(
+     let size = alloc_info.allocation_size;
+     let memory_type_index = alloc_info.memory_type_index;
+ 
++    // Emulated Win32 memory sharing: an import reuses the exporter's
++    // server-side allocation instead of creating a fresh one.
++    const VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR: u32 = 1000073000;
++    #[repr(C)]
++    struct ImportWin32 {
++        stype: u32,
++        _pad: u32,
++        pnext: *const core::ffi::c_void,
++        handle_type: u32,
++        _pad2: u32,
++        handle: usize,
++    }
++    let mut import_handle: usize = 0;
++    let mut pnext = alloc_info.p_next as *const ImportWin32;
++    while !pnext.is_null() {
++        let node = &*pnext;
++        if node.stype == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR {
++            import_handle = node.handle;
++            break;
++        }
++        pnext = node.pnext as *const ImportWin32;
++    }
++    if import_handle != 0 {
++        let memory_id = import_handle as u64;
++        if dev.client.allocation_exists(memory_id) {
++            dev.client.export_memory_win32(memory_id);
++            *p_memory = ash::vk::DeviceMemory::from_raw(memory_id);
++            crate::client::file_log("vkAllocateMemory import-shared exit");
++            return ash::vk::Result::SUCCESS;
++        }
++    }
++
+     let phys = &*dev.physical_device;
+     let property_flags = phys
+         .snapshot
+@@ -234,20 +266,14 @@ pub unsafe extern "system" fn vkGetMemoryWin32HandleKHR(
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
+ 
+-    #[cfg(windows)]
+-    {
+-        let handle = win32_handle::CreateEventW(
+-            std::ptr::null_mut(),
+-            0,
+-            0,
+-            std::ptr::null(),
+-        );
+-        if handle == 0 {
+-            return ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+-        }
+-        *p_handle = handle;
+-        return ash::vk::Result::SUCCESS;
+-    }
++    // Emulated sharing: the memory object id doubles as the exported handle.
++    // Imports within this process recover the same server-side allocation.
++    let info = &*p_get_win32_handle_info;
++    let memory_id = info.memory.as_raw();
++    let dev = DeviceDispatchable::from_vk(device);
++    dev.client.export_memory_win32(memory_id);
++    *p_handle = memory_id as ash::vk::HANDLE;
++    return ash::vk::Result::SUCCESS;
+ 
+     #[cfg(not(windows))]
+     {
+@@ -283,6 +309,9 @@ pub unsafe extern "system" fn vkFreeMemory(
+     let dev = DeviceDispatchable::from_vk(device);
+     let memory_id = memory.as_raw();
+ 
++    if dev.client.release_memory_ref(memory_id) {
++        return;
++    }
+     dev.client.unregister_allocation(memory_id);
+     let _ = dev.client.send_request(Request::DestroyResource {
+         handle_id: memory_id,
+-- 
+2.34.1
+
