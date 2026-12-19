@@ -917,10 +917,14 @@ static const WCHAR gpu_webgpu_plain_defaults[] =
     L" --enable-unsafe-webgpu";
 
 /* On Windows, content WebGPU only searches the D3D12 backend by default, which
-   cannot exist on Win7. Native Win7 GPU drivers do provide D3D11, so point
-   WebGPU at Dawn's D3D11 backend (no external-image requirement there). */
-static const WCHAR webgpu_d3d11_defaults[] =
-    L" --use-webgpu-adapter=d3d11 --enable-unsafe-webgpu";
+   cannot exist on Win7. Physical machines use the same OpenGLES adapter as
+   mesh: Dawn's GL backend renders through ANGLE, and ANGLE's own backend
+   selection is untouched here, so on native drivers it stays on hardware
+   D3D11 while mesh guests ride the injected Vulkan path. This keeps WebGPU
+   and WebNN on one validated configuration instead of two divergent ones;
+   the previous d3d11 adapter value depended on Dawn's less-tested D3D11
+   backend driving the Win7-era native driver directly. */
+#define webgpu_d3d11_defaults gpu_webgpu_swiftshader_defaults
 
 static BOOL cw7_gpu_mesh_swiftshader(void) {
     WCHAR value[16];
