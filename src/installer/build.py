@@ -109,6 +109,7 @@ def stage(work, offline):
     patch_pa_mask = runpy.run_path(str(ROOT / "src/cw7/patch-pa-mask.py"))["patch_pa_mask"]
     patch_ua_platform = runpy.run_path(str(ROOT / "src/cw7/patch-ua-platform.py"))["patch_ua_platform"]
     patch_critsec_mod = runpy.run_path(str(ROOT / "src/cw7/patch-critsec-flags.py"))
+    patch_webgpu_luid = runpy.run_path(str(ROOT / "src/cw7/patch-webgpu-luid.py"))["patch"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
@@ -134,6 +135,32 @@ def stage(work, offline):
             # clamp to the Win10 fallback so Chrome stops depending on the
             # injected --user-agent bypass.
             patch_ua_platform(str(file))
+            # WebGPU hard-requires an ANGLE-D3D11 LUID on Windows; skip the
+            # chaining block so Vulkan/D3D11-DXVK enumeration can proceed.
+            file.write_bytes(patch_webgpu_luid(file.read_bytes(), str(file)))
+
+    # Replace the bundled LiteRT WebGPU accelerator with the current upstream
+    # prebuilt. Chrome 159 vendors a build whose ml-drift elementwise kernels
+    # misread low-rank constant tensors (every non-scalar constant collapsed
+    # along dim0, breaking all real-world WebNN-GPU bias/weight math); fixed
+    # upstream in ml-drift feaf2340 and shipped in the pinned prebuilt. The
+    # newer build also drops the hardcoded D3D12 backend requirement that made
+    # WebNN-GPU impossible on Win7, so the patch-litert-backend.py rewrite is
+    # no longer needed. Its api-set imports are rewritten by patch_imports so
+    # the DLL loads on a stock Win7 install.
+    litert_url = ("https://github.com/google-ai-edge/LiteRT/raw/"
+                  "727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/"
+                  "litert/prebuilt/windows_x86_64/libLiteRtWebGpuAccelerator.dll")
+    litert_sha256 = "b48d84a426b356c5075f10591997b25958abdfb5f34eea0ec44ab652b8ad484f"
+    litert = work / "libLiteRtWebGpuAccelerator.dll"
+    if not litert.exists():
+        with urlopen(litert_url, timeout=300) as response:
+            litert.write_bytes(response.read())
+    if hashlib.sha256(litert.read_bytes()).hexdigest() != litert_sha256:
+        raise ValueError("Unexpected LiteRT accelerator binary")
+    litert_in_tree = version / "libLiteRtWebGpuAccelerator.dll"
+    shutil.copyfile(litert, litert_in_tree)
+    patch_imports(str(litert_in_tree))
 
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
