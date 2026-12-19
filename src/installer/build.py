@@ -195,7 +195,7 @@ def stage(work, offline):
     proxies = ROOT / "artifacts/proxies"
     # Rebuild modified proxies. The prebuilt Winsock DLL has a custom
     # ordinal map and must not be replaced by a plain linker output.
-    zig_lib = Path(json.loads(subprocess.check_output(["zig", "env"]))["lib_dir"])
+    zig_lib = Path(json.loads(subprocess.check_output(["zig", "env"]))["lib_dir"]).resolve()
     cw7 = ROOT / "src/cw7"
     rebuild = {
         "w7k32.dll": [cw7 / "cw7impl.c", proxies / "w7k32.dll.def"],
