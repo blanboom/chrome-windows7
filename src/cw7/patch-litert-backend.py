@@ -1,4 +1,11 @@
-"""Patch libLiteRtWebGpuAccelerator.dll: force WebGPU backend D3D12 -> Vulkan.
+"""DEPRECATED: superseded by the accelerator replacement in installer/build.py.
+
+The build now swaps the bundled DLL for the upstream LiteRT prebuilt, which
+both fixes the low-rank constant tensor bug (ml-drift feaf2340) and removes
+the hardcoded D3D12 backend this script patched around. Kept for reference
+only; nothing in the pipeline invokes it.
+
+Patch libLiteRtWebGpuAccelerator.dll: force WebGPU backend D3D12 -> Vulkan.
 
 On Windows, ml-drift's CreateWebGpuEnvironment hardcodes
 wgpu::BackendType::D3D12 for the ExecutionEnvironment it creates for the
