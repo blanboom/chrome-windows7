@@ -36,8 +36,281 @@ char *strchr(const char *s, int c) {
 }
 
 int _tls_index = 0;
+/* ------- WebNN default-enable memory patcher -------
+   Chromium compiles WebMachineLearningNeuralNetwork disabled-by-default, yet
+   the full pipeline works on Win7 (ORT fails without WinAppRuntime and
+   Chromium falls back to the portable LiteRT/TFLite backend - numerically
+   verified end-to-end on Win7). Command-line feature flags are not acceptable
+   here: Chrome must keep its stock invocation. Instead flip the Feature
+   object's default state in memory. chrome.dll keeps a {name-string,
+   feature-object} pair table in .rdata; the object layout begins with
+   {const char* name; int default_state}. The object is zero-initialized in
+   the image and filled by dynamic initialization, so the scan validates the
+   name field before writing. This proxy loads into every chrome process, so
+   browser, GPU and renderer processes all get the same default state - no
+   command-line propagation needed. */
+
+static void cw7_dbg_log(const char *tag, ULONG_PTR a, ULONG_PTR b) {
+    HANDLE f = CreateFileA("C:\\w7k32-patch.log", GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    SetFilePointer(f, 0, 0, FILE_END);
+    char buf[128];
+    int n = 0;
+    const char *hexd = "0123456789abcdef";
+    while (tag[n]) { buf[n] = tag[n]; ++n; }
+    buf[n++] = ' ';
+    for (int i = 60; i >= 0; i -= 4) buf[n++] = hexd[(a >> i) & 15];
+    buf[n++] = ' ';
+    for (int i = 60; i >= 0; i -= 4) buf[n++] = hexd[(b >> i) & 15];
+    buf[n++] = '\r'; buf[n++] = '\n';
+    DWORD w;
+    WriteFile(f, buf, n, &w, 0);
+    CloseHandle(f);
+}
+static int cw7_scan_patch_webnn(const unsigned char *base, SIZE_T size) {
+    static const char needle[] = "WebMachineLearningNeuralNetwork";
+    const SIZE_T nlen = sizeof(needle) - 1;
+    int patched = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    unsigned char *addr = (unsigned char *)base;
+    unsigned char *end = base + size;
+    const unsigned char *strs[8];
+    int nstr = 0;
+    /* pass 1: locate ALL copies of the feature name string - the binary
+       contains more than one Feature object under this name. */
+    while (addr < end && nstr < 8) {
+        if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi))
+            break;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) != PAGE_NOACCESS &&
+            !(mbi.Protect & PAGE_GUARD)) {
+            const unsigned char *p = (const unsigned char *)mbi.BaseAddress;
+            SIZE_T n = mbi.RegionSize;
+            for (SIZE_T i = 0; i + nlen <= n; ++i) {
+                if (p[i] == 'W') {
+                    SIZE_T k = 0;
+                    while (k < nlen && p[i + k] == (unsigned char)needle[k])
+                        ++k;
+                    if (k == nlen) {
+                        int dup = 0;
+                        for (int d = 0; d < nstr; ++d)
+                            if (strs[d] == p + i)
+                                dup = 1;
+                        if (!dup) {
+                            strs[nstr++] = p + i;
+                            cw7_dbg_log("STR   ", (ULONG_PTR)(p + i), nstr);
+                        }
+                    }
+                }
+            }
+        }
+        addr = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    if (!nstr) {
+        cw7_dbg_log("NOSTR ", 0, 0);
+        return 0;
+    }
+    /* pass 2: the Feature object IS the 16-byte struct whose first qword is
+       the name pointer: {const char* name; void* tagged_state}. tagged_state
+       points into the shared FeatureStateStorage at an offset equal to the
+       feature's default state (0 here since WebNN is disabled-by-default),
+       so it is already the exact cache word address. Write the packed cache:
+       bit24 = resolved-enabled, bit25 = explicit-override, low16 = caching
+       context 1 (the main FeatureList context). The explicit-override bit is
+       what content/child/runtime_features.cc requires to propagate the state
+       into the Blink runtime feature (kSetOnlyIfOverridden), so this single
+       write covers navigator.ml exposure, the browser service binding and
+       the GPU-process feature status at once. */
+    addr = (unsigned char *)base;
+    while (addr < end) {
+        if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi))
+            break;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) != PAGE_NOACCESS &&
+            !(mbi.Protect & PAGE_GUARD)) {
+            unsigned char *p = (unsigned char *)mbi.BaseAddress;
+            SIZE_T n = mbi.RegionSize;
+            for (SIZE_T i = 0; i + 16 <= n; i += 8) {
+                const unsigned char *hitname =
+                    *(const unsigned char **)(p + i);
+                int isname = 0;
+                for (int d = 0; d < nstr; ++d)
+                    if (hitname == strs[d])
+                        isname = 1;
+                if (isname) {
+                    unsigned char *tagged = *(unsigned char **)(p + i + 8);
+                    cw7_dbg_log("OBJ   ", (ULONG_PTR)(p + i), (ULONG_PTR)tagged);
+                    unsigned char *storage =
+                        (unsigned char *)((ULONG_PTR)tagged & ~(ULONG_PTR)3);
+                    MEMORY_BASIC_INFORMATION smbi;
+                    if (!tagged)
+                        continue;
+                    if (VirtualQuery(storage, &smbi, sizeof(smbi)) != sizeof(smbi))
+                        continue;
+                    if (smbi.State != MEM_COMMIT)
+                        continue;
+                    volatile ULONG_PTR *tagp =
+                        (volatile ULONG_PTR *)(p + i + 8);
+                    if ((*tagp & 3) != 1) {
+                        DWORD tp;
+                        if (VirtualProtect(p + i + 8, 8, PAGE_READWRITE, &tp)) {
+                            *tagp = ((*tagp) | 1);
+                            VirtualProtect(p + i + 8, 8, tp, &tp);
+                        } else {
+                            *tagp = ((*tagp) | 1);
+                        }
+                    }
+                    volatile unsigned *cache = (volatile unsigned *)storage;
+                    unsigned cur = *cache;
+                    unsigned ctx = cur & 0xFFFFu;
+                    unsigned want = (cur | (3u << 24));
+                    if (!ctx)
+                        want |= 1u;
+                    if (cur != want) {
+                        DWORD oldprot;
+                        if (VirtualProtect(storage, 4, PAGE_READWRITE, &oldprot)) {
+                            *cache = want;
+                            VirtualProtect(storage, 4, oldprot, &oldprot);
+                        } else {
+                            *cache = want;
+                        }
+                        cw7_dbg_log("WROTE ", (ULONG_PTR)storage, *cache);
+                    }
+                    ++patched;
+                }
+            }
+        }
+        addr = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return patched;
+}
+
+static DWORD WINAPI cw7_webnn_patch_thread(void *unused) {
+    (void)unused;
+    HMODULE chrome = 0;
+    /* poll at 1ms: chrome.dll mapping, its static init and ChromeMain's
+       FeatureList init all complete within tens of ms - coarse polling
+       sleeps straight through the patch window. */
+    for (int tries = 0; tries < 60000 && !chrome; ++tries) {
+        chrome = GetModuleHandleW(L"chrome.dll");
+        if (!chrome)
+            Sleep(1);
+    }
+    if (!chrome)
+        return 0;
+    /* image size straight from the PE header; no psapi on win7. */
+    const unsigned char *base = (const unsigned char *)chrome;
+    /* image header pages are always committed for a loaded module */
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    const IMAGE_NT_HEADERS64 *nt =
+        (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+    /* Bound the scan to .rdata + .data: the Feature objects and their name
+       strings live there; skipping .text cuts the scan from ~300MB to ~40MB
+       which matters in renderers where blink init happens quickly. */
+    const IMAGE_SECTION_HEADER *sec =
+        (const IMAGE_SECTION_HEADER *)((const unsigned char *)nt +
+                                       sizeof(IMAGE_NT_HEADERS64));
+    const unsigned char *lo = 0, *hi = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        char sn[9] = {0};
+        memcpy(sn, sec[i].Name, 8);
+        if (!strcmp(sn, ".rdata") || !strcmp(sn, ".data") ||
+            !strcmp(sn, ".rodata")) {
+            const unsigned char *s = base + sec[i].VirtualAddress;
+            const unsigned char *e = s + sec[i].Misc.VirtualSize;
+            if (!lo || s < lo)
+                lo = s;
+            if (!hi || e > hi)
+                hi = e;
+        }
+    }
+    if (!lo || !hi || hi <= lo)
+        return 0;
+    /* Fast path for the shipped build: chrome.dll 159.0.8154.108 keeps the
+       feature name at rva 0x10bfca50 and the Feature object at rva
+       0x10be2cf0. Validate the layout signature before trusting it; any
+       mismatch falls back to the full scan so other versions still work. */
+    static const char needle2[] = "WebMachineLearningNeuralNetwork";
+    const unsigned char *fstr = base + 0x10bfca50;
+    const unsigned char *fobj = base + 0x10bfca70;
+    int fast_ok = 1;
+    int bad_i = -1;
+    for (int i = 0; i < (int)(sizeof(needle2) - 1); ++i)
+        if (fstr[i] != (unsigned char)needle2[i]) {
+            fast_ok = 0;
+            bad_i = i;
+            break;
+        }
+    cw7_dbg_log("FSIG  ", (ULONG_PTR)fstr, (ULONG_PTR)(bad_i >= 0 ? fstr[bad_i] : 0xFF));
+    if (fast_ok && *(const unsigned char **)fobj != fstr) {
+        cw7_dbg_log("FOBJX ", (ULONG_PTR)fobj, *(const ULONG_PTR *)fobj);
+        fast_ok = 0;
+    }
+    if (fast_ok) {
+        unsigned char *storage =
+            (unsigned char *)((ULONG_PTR)(*(unsigned char **)(fobj + 8)) &
+                              ~(ULONG_PTR)3);
+        /* reapply for the whole startup window: FeatureList may resolve and
+           rewrite the cache at first access, so preserve whatever caching
+           context it stamps (low 16 bits) and only force the state bits. */
+        for (int round = 0; round < 400; ++round) {
+            DWORD oldprot;
+            /* also retag the Feature's default state: tagged_state points
+               into the state storage AT OFFSET = default state, so OR-ing
+               the low bit makes GetDefaultState() report enabled - this
+               covers readers that run before FeatureList registers. */
+            volatile ULONG_PTR *tagp = (volatile ULONG_PTR *)(fobj + 8);
+            if ((*tagp & 3) != 1) {
+                DWORD tp;
+                if (VirtualProtect(fobj + 8, 8, PAGE_READWRITE, &tp)) {
+                    *tagp = ((*tagp) | 1);
+                    VirtualProtect(fobj + 8, 8, tp, &tp);
+                } else {
+                    *tagp = ((*tagp) | 1);
+                }
+            }
+            volatile unsigned *cache = (volatile unsigned *)storage;
+            unsigned cur = *cache;
+            unsigned ctx = cur & 0xFFFFu;
+            unsigned want = (cur | (3u << 24));
+            if (!ctx)
+                want |= 1u;
+            if (cur != want) {
+                if (VirtualProtect(storage, 4, PAGE_READWRITE, &oldprot)) {
+                    *cache = want;
+                    VirtualProtect(storage, 4, oldprot, &oldprot);
+                } else {
+                    *cache = want;
+                }
+                cw7_dbg_log("FASTW", (ULONG_PTR)storage, *cache);
+            }
+            Sleep(1); /* tight reapply: the one-shot gpu status read must
+                          not slip between a re-resolve and our rewrite */
+        }
+    }
+    /* Always run the generic scan too (including after a fast-path hit):
+       the binary holds a second identically-named Feature object (mojom and
+       mojom-blink generated copies) and different call sites reference
+       different objects. */
+    for (int round = 0; round < 100; ++round) {
+        cw7_scan_patch_webnn(lo, (SIZE_T)(hi - lo));
+        Sleep(50);
+    }
+    return 0;
+}
+
 BOOL WINAPI DllMainCRTStartup(void *h, unsigned long reason, void *r) {
-    (void)h; (void)reason; (void)r;
+    (void)h; (void)r;
+    if (reason == DLL_PROCESS_ATTACH) {
+        HANDLE t = CreateThread(0, 0, cw7_webnn_patch_thread, 0, 0, 0);
+        if (t)
+            CloseHandle(t);
+    }
     return 1;
 }
 
@@ -147,32 +420,58 @@ BOOL WINAPI cw7_SetDefaultDllDirectories(DWORD flags) {
     return TRUE;
 }
 
-/* Before KB2533623, Win7 rejects the search flags used by Skia and
-   Media Foundation. Resolve these OS components by absolute path only. */
+/* Before KB2533623, Win7 rejects the LOAD_LIBRARY_SEARCH_* flags used by
+   Skia, Media Foundation and Dawn (DynamicLib::OpenSystemLibrary loads
+   dxgi.dll/d3d11.dll with LOAD_LIBRARY_SEARCH_SYSTEM32 and fails with
+   ERROR_INVALID_PARAMETER). Fall back to the legacy loader, which still
+   searches the application directory - required so application-local
+   override dlls (e.g. DXVK) win - and then System32. */
+static BOOL cw7_has_path_sep(const WCHAR *s) {
+    while (*s) {
+        if (*s == L'\\' || *s == L'/')
+            return TRUE;
+        ++s;
+    }
+    return FALSE;
+}
+
 HMODULE WINAPI cw7_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
+    /* Dawn's d3d PlatformFunctions loads dxgi.dll/d3d11.dll with
+       LOAD_LIBRARY_SEARCH_SYSTEM32, which both fails outright on Win7 without
+       KB2533623 and - even where the KB exists - always resolves the Win7
+       system copy, which lacks CreateDXGIFactory2/DXGIGetDebugInterface1
+       (Win8+). When the application directory carries override copies (the
+       DXVK chain), prefer them; stock installs ship no such files, so the
+       system path is unchanged there. */
+    if (name && !file && cw7_on_win7() &&
+        (flags == LOAD_LIBRARY_SEARCH_SYSTEM32 || flags == LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) &&
+        !cw7_has_path_sep(name)) {
+        if (!lstrcmpiW(name, L"dxgi.dll") || !lstrcmpiW(name, L"d3d11.dll") ||
+            !lstrcmpiW(name, L"d3d12.dll")) {
+            WCHAR path[MAX_PATH];
+            DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+            while (len && path[len] != L'\\')
+                --len;
+            path[len + 1] = L'\0';
+            if (len + 1 + lstrlenW(name) < MAX_PATH) {
+                lstrcpyW(path + len + 1, name);
+                if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+                    HMODULE override_module =
+                        LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (override_module)
+                        return override_module;
+                }
+            }
+        }
+    }
+
     HMODULE module = LoadLibraryExW(name, file, flags);
     if (module || GetLastError() != ERROR_INVALID_PARAMETER || !name || file ||
         (flags != LOAD_LIBRARY_SEARCH_SYSTEM32 && flags != LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) ||
         !cw7_on_win7())
         return module;
 
-    WCHAR path[MAX_PATH];
-    UINT length = GetSystemDirectoryW(path, MAX_PATH);
-    if (!length || length + 2 >= MAX_PATH) {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return NULL;
-    }
-    path[length] = L'\\';
-    const WCHAR *components[] = {L"dwrite.dll", L"mf.dll", L"mfplat.dll", L"mfreadwrite.dll"};
-    for (unsigned i = 0; i < ARRAYSIZE(components); ++i) {
-        if (length + 2 + lstrlenW(components[i]) > MAX_PATH)
-            continue;
-        lstrcpyW(path + length + 1, components[i]);
-        if (!lstrcmpiW(name, components[i]) || !lstrcmpiW(name, path))
-            return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    }
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return NULL;
+    return LoadLibraryW(name);
 }
 
 /* LoadLibraryExA is the ANSI counterpart used by Dawn's DynamicLib.  Win7
@@ -599,13 +898,29 @@ static int cw7_on_win7(void){
    drivers just the same. It is a no-op where nothing is blocklisted. */
 static const WCHAR features[] =
     L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
-/* Select the SwiftShader-named Vulkan implementation only when the gpu-mesh
-   driver package asks us to spoof it. Physical Win7 GPU drivers keep their
-   native ANGLE/D3D path instead of being forced onto software Vulkan. */
-static const WCHAR gpu_defaults[] =
-    L" --use-gl=angle --use-angle=swiftshader-webgl"
-    L" --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader"
+/* In gpu-mesh environments, route ANGLE through its Vulkan backend: the mesh
+   ICD presents a remote hardware Vulkan device, and QEMU guests have no
+   D3D11 for ANGLE's default backend. Physical Win7 GPU drivers keep their
+   native ANGLE/D3D path instead of being forced onto Vulkan. */
+static const WCHAR gpu_gl_defaults[] =
+    L" --use-gl=angle --use-angle=vulkan"
+    L" --enable-unsafe-swiftshader";
+/* Mesh environments use Dawn's OpenGLES backend: it renders through ANGLE,
+   which the gl defaults already route onto the mesh Vulkan device, so WebGPU
+   content ends up hardware-accelerated without needing Dawn's Vulkan backend.
+   The swiftshader adapter value is not usable here: it forces the fallback
+   (CPU-type) adapter, and the fallback-adapter canvas copy path does not
+   composite in practice (verified with both mesh and real SwiftShader). */
+static const WCHAR gpu_webgpu_swiftshader_defaults[] =
+    L" --use-webgpu-adapter=opengles --enable-unsafe-webgpu";
+static const WCHAR gpu_webgpu_plain_defaults[] =
     L" --enable-unsafe-webgpu";
+
+/* On Windows, content WebGPU only searches the D3D12 backend by default, which
+   cannot exist on Win7. Native Win7 GPU drivers do provide D3D11, so point
+   WebGPU at Dawn's D3D11 backend (no external-image requirement there). */
+static const WCHAR webgpu_d3d11_defaults[] =
+    L" --use-webgpu-adapter=d3d11 --enable-unsafe-webgpu";
 
 static BOOL cw7_gpu_mesh_swiftshader(void) {
     WCHAR value[16];
@@ -659,18 +974,26 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     WCHAR *cmd = GetCommandLineW();
     (void)result;
     browser_args = cmd;
-    if (has_switch(cmd, L"type"))
-        return TRUE;
+    BOOL child = has_switch(cmd, L"type");
 
     // Keep Chrome's default user-data directory. App-Bound Encryption is
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
+    /* Suppress each switch group independently: chrome propagates only some
+       switches to child processes, so e.g. the gpu process carries use-angle
+       but still needs the WebGPU adapter flags injected locally. Child
+       processes get ONLY the WebGPU group: everything else either reaches
+       them through chrome's own switch propagation or is browser-only. */
+    BOOL mesh = cw7_gpu_mesh_swiftshader();
     const WCHAR *defaults[] = {
-        has_switch(cmd, L"enable-features") ? L"" : features,
-        !cw7_gpu_mesh_swiftshader() ||
-                has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle") ||
-                has_switch(cmd, L"use-webgpu-adapter")
-            ? L"" : gpu_defaults,
+        child || has_switch(cmd, L"enable-features") ? L"" : features,
+        child || has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle")
+            ? L""
+            : (mesh ? gpu_gl_defaults : L""),
+        has_switch(cmd, L"use-webgpu-adapter")
+            ? L""
+            : (mesh ? gpu_webgpu_swiftshader_defaults
+                    : webgpu_d3d11_defaults),
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
