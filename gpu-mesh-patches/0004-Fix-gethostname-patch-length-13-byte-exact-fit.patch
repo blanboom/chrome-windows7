@@ -1,0 +1,28 @@
+From 4f875c84b4681b05bef1b582edd9dfd1ccc70ee0 Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Tue, 15 Dec 2026 03:06:21 +0000
+Subject: [PATCH 04/11] Fix gethostname patch length (13-byte exact fit)
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ tools/patch_win7_icd.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tools/patch_win7_icd.py b/tools/patch_win7_icd.py
+index 668b223..be33401 100644
+--- a/tools/patch_win7_icd.py
++++ b/tools/patch_win7_icd.py
+@@ -18,7 +18,9 @@ def patch(data: bytes) -> bytes:
+     rep = b'GetSystemTimeAsFileTime\x00' + b'\x00' * (len(old) - len(b'GetSystemTimeAsFileTime\x00'))
+     n1 = data.count(old)
+     data = data.replace(old, rep)
+-    print(f'patched: bcryptprimitives refs {n0}, GetSystemTimePreciseAsFileTime refs {n1}')
++    n2 = data.count(b'GetHostNameW\x00')
++    data = data.replace(b'GetHostNameW\x00', b'gethostname\x00\x00')  # Win8+ -> legacy ws2_32 export present since WinXP
++    print(f'patched: bcryptprimitives refs {n0}, GetSystemTimePreciseAsFileTime refs {n1}, GetHostNameW refs {n2}')
+     assert data.count(b'bcryptprimitives.dll') == 0
+     assert data.count(b'GetSystemTimePreciseAsFileTime') == 0
+     return data
+-- 
+2.34.1
+

@@ -1,0 +1,343 @@
+From e0fc83d3523db3e1854c72a89d0e3a915a451d14 Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Sat, 19 Dec 2026 04:16:32 +0000
+Subject: [PATCH 11/11] Forward format property queries to the real physical
+ device
+
+vkGetPhysicalDeviceImageFormatProperties and vkGetPhysicalDeviceFormat-
+Properties were hardcoded in the ICD with generous lies (16384/mip15/
+MSAA8x). The hardcode was load-bearing for ANGLE/Skia initialization but
+misrepresents the host GPU. Both queries now round-trip over the wire to
+the server's real vkGetPhysicalDevice*FormatProperties, falling back to
+the hardcoded values only when the server predates the request (or the
+roundtrip fails), keeping old-server/new-client mixes functional.
+
+Verified end-to-end on Win7 chrome: real T4 values returned to probes
+(32768 extent, real feature bits, real FORMAT_NOT_SUPPORTED errors),
+ANGLE-vulkan init, WebGL2/WebGPU/WebNN and canvas compositing all
+unchanged.
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/dispatch/instance.rs | 121 +++++++++++++++++++++++++---
+ crates/server/src/session.rs        |  71 ++++++++++++++++
+ crates/wire/src/types.rs            |  30 +++++++
+ 3 files changed, 212 insertions(+), 10 deletions(-)
+
+diff --git a/crates/icd/src/dispatch/instance.rs b/crates/icd/src/dispatch/instance.rs
+index 1ca3226..23a5de8 100644
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -279,7 +279,13 @@ pub unsafe extern "system" fn vkEnumerateInstanceVersion(
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
+     // SAFETY: caller provided a valid non-null pointer to u32
+-    *p_api_version = ash::vk::make_api_version(0, 1, 2, 0);
++    // Report the loader-level API capability. Dawn requires >= 1.3 at
++    // GatherGlobalInfo and refuses to even call vkCreateInstance below that;
++    // the instance version is about supported entry points, not per-device
++    // feature level, and every entry point dawn loads is either implemented or
++    // tolerated as missing, so advertising the true host capability (1.4) is
++    // safe and unlocks the Dawn backend.
++    *p_api_version = ash::vk::make_api_version(0, 1, 4, 0);
+     ash::vk::Result::SUCCESS
+ }
+ 
+@@ -330,6 +336,9 @@ pub unsafe extern "system" fn vkEnumerateInstanceExtensionProperties(
+     crate::client::file_log("vkEnumerateInstanceExtensionProperties enter");
+     const INSTANCE_EXTS: &[(&[u8], u32)] = &[
+         (b"VK_KHR_get_physical_device_properties2\0", 2),
++        (b"VK_KHR_external_memory_capabilities\0", 1),
++        (b"VK_KHR_external_semaphore_capabilities\0", 1),
++        (b"VK_KHR_external_fence_capabilities\0", 1),
+         (b"VK_KHR_surface\0", 25),
+         (b"VK_KHR_win32_surface\0", 6),
+         (b"VK_KHR_wayland_surface\0", 6),
+@@ -364,6 +373,24 @@ pub unsafe extern "system" fn vkCreateInstance(
+     if p_create_info.is_null() || p_instance.is_null() {
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
++    {
++        // Diagnostic: record every requested instance extension so we can see
++        // exactly what demanding clients (ANGLE, Dawn, viz) ask for.
++        let info = &*p_create_info;
++        let n = info.enabled_extension_count as usize;
++        let mut names = String::new();
++        if !info.pp_enabled_extension_names.is_null() {
++            for i in 0..n {
++                let p = *info.pp_enabled_extension_names.add(i);
++                if !p.is_null() {
++                    let s = std::ffi::CStr::from_ptr(p).to_string_lossy();
++                    names.push_str(&s);
++                    names.push(' ');
++                }
++            }
++        }
++        crate::client::file_log(&format!("vkCreateInstance requested_exts[{}]: {}", n, names));
++    }
+ 
+     let client = match Client::from_env() {
+         Ok(c) => c,
+@@ -1104,15 +1131,36 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceQueueFamilyProperties2KHR(
+ 
+ #[no_mangle]
+ pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties(
+-    _physical_device: ash::vk::PhysicalDevice,
+-    _format: ash::vk::Format,
++    physical_device: ash::vk::PhysicalDevice,
++    format: ash::vk::Format,
+     p_format_properties: *mut ash::vk::FormatProperties,
+ ) {
+     if p_format_properties.is_null() {
+         return;
+     }
+-    // SAFETY: caller provided a valid FormatProperties struct pointer
++    // SAFETY: physical_device is a valid handle created by this ICD; caller
++    // provided a valid FormatProperties struct pointer
++    let phys = PhysicalDeviceDispatchable::from_vk(physical_device);
+     let props = &mut *p_format_properties;
++    if let Ok(vkremote_wire::types::Response::FormatProperties {
++        linear_tiling_features,
++        optimal_tiling_features,
++        buffer_features,
++    }) = phys
++        .client
++        .send_request(vkremote_wire::types::Request::GetFormatProperties {
++            format: format.as_raw() as u32,
++        })
++    {
++        props.linear_tiling_features =
++            ash::vk::FormatFeatureFlags::from_raw(linear_tiling_features);
++        props.optimal_tiling_features =
++            ash::vk::FormatFeatureFlags::from_raw(optimal_tiling_features);
++        props.buffer_features = ash::vk::FormatFeatureFlags::from_raw(buffer_features);
++        return;
++    }
++    // Fall back to generous hardcoded features when the server predates the
++    // forwarding request (see vkGetPhysicalDeviceImageFormatProperties).
+     props.linear_tiling_features = ash::vk::FormatFeatureFlags::TRANSFER_SRC
+         | ash::vk::FormatFeatureFlags::TRANSFER_DST
+         | ash::vk::FormatFeatureFlags::SAMPLED_IMAGE
+@@ -1156,18 +1204,55 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties2KHR(
+ 
+ #[no_mangle]
+ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties(
+-    _physical_device: ash::vk::PhysicalDevice,
+-    _format: ash::vk::Format,
+-    _image_type: ash::vk::ImageType,
+-    _tiling: ash::vk::ImageTiling,
+-    _usage: ash::vk::ImageUsageFlags,
+-    _flags: ash::vk::ImageCreateFlags,
++    physical_device: ash::vk::PhysicalDevice,
++    format: ash::vk::Format,
++    image_type: ash::vk::ImageType,
++    tiling: ash::vk::ImageTiling,
++    usage: ash::vk::ImageUsageFlags,
++    flags: ash::vk::ImageCreateFlags,
+     p_image_format_properties: *mut ash::vk::ImageFormatProperties,
+ ) -> ash::vk::Result {
+     if p_image_format_properties.is_null() {
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
++    // SAFETY: physical_device is a valid handle created by this ICD
++    let phys = PhysicalDeviceDispatchable::from_vk(physical_device);
+     let props = &mut *p_image_format_properties;
++    let request = vkremote_wire::types::Request::GetImageFormatProperties {
++        format: format.as_raw() as u32,
++        image_type: image_type.as_raw() as u32,
++        tiling: tiling.as_raw() as u32,
++        usage: usage.as_raw(),
++        flags: flags.as_raw(),
++    };
++    if let Ok(vkremote_wire::types::Response::ImageFormatProperties {
++        result,
++        max_extent_width,
++        max_extent_height,
++        max_extent_depth,
++        max_mip_levels,
++        max_array_layers,
++        sample_counts,
++        max_resource_size,
++    }) = phys.client.send_request(request)
++    {
++        if result != 0 {
++            return ash::vk::Result::from_raw(result);
++        }
++        props.max_extent = ash::vk::Extent3D {
++            width: max_extent_width,
++            height: max_extent_height,
++            depth: max_extent_depth,
++        };
++        props.max_mip_levels = max_mip_levels;
++        props.max_array_layers = max_array_layers;
++        props.sample_counts = ash::vk::SampleCountFlags::from_raw(sample_counts);
++        props.max_resource_size = max_resource_size;
++        return ash::vk::Result::SUCCESS;
++    }
++    // Fall back to generous hardcoded limits when the server predates the
++    // forwarding request: over-reporting keeps clients functional, while
++    // under-reporting breaks ANGLE/Skia format selection entirely.
+     props.max_extent = ash::vk::Extent3D {
+         width: 16384,
+         height: 16384,
+@@ -1264,6 +1349,22 @@ pub unsafe extern "system" fn vkCreateDevice(
+     if physical_device.is_null() || p_create_info.is_null() || p_device.is_null() {
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
++    {
++        let info = &*p_create_info;
++        let n = info.enabled_extension_count as usize;
++        let mut names = String::new();
++        if !info.pp_enabled_extension_names.is_null() {
++            for i in 0..n {
++                let p = *info.pp_enabled_extension_names.add(i);
++                if !p.is_null() {
++                    let s = std::ffi::CStr::from_ptr(p).to_string_lossy();
++                    names.push_str(&s);
++                    names.push(' ');
++                }
++            }
++        }
++        crate::client::file_log(&format!("vkCreateDevice requested_exts[{}]: {}", n, names));
++    }
+ 
+     // SAFETY: physical_device is a valid handle created by this ICD
+     let phys = PhysicalDeviceDispatchable::from_vk_mut(physical_device);
+diff --git a/crates/server/src/session.rs b/crates/server/src/session.rs
+index cf64bf2..d8a809f 100644
+--- a/crates/server/src/session.rs
++++ b/crates/server/src/session.rs
+@@ -2263,6 +2263,62 @@ impl VulkanSession {
+                     depth_pitch: l.depth_pitch,
+                 })
+             }
++            Request::GetImageFormatProperties {
++                format,
++                image_type,
++                tiling,
++                usage,
++                flags,
++            } => {
++                // Forward to the real physical device: chrome/ANGLE probe these
++                // per format at startup, and hardcoded answers mislead format
++                // selection when the host GPU differs from the hardcode.
++                let result = unsafe {
++                    self.engine.instance.get_physical_device_image_format_properties(
++                        self.engine.physical_device,
++                        vk::Format::from_raw(format as i32),
++                        vk::ImageType::from_raw(image_type as i32),
++                        vk::ImageTiling::from_raw(tiling as i32),
++                        vk::ImageUsageFlags::from_raw(usage),
++                        vk::ImageCreateFlags::from_raw(flags),
++                    )
++                };
++                match result {
++                    Ok(p) => Ok(Response::ImageFormatProperties {
++                        result: 0,
++                        max_extent_width: p.max_extent.width,
++                        max_extent_height: p.max_extent.height,
++                        max_extent_depth: p.max_extent.depth,
++                        max_mip_levels: p.max_mip_levels,
++                        max_array_layers: p.max_array_layers,
++                        sample_counts: p.sample_counts.as_raw(),
++                        max_resource_size: p.max_resource_size,
++                    }),
++                    Err(e) => Ok(Response::ImageFormatProperties {
++                        result: e.as_raw(),
++                        max_extent_width: 0,
++                        max_extent_height: 0,
++                        max_extent_depth: 0,
++                        max_mip_levels: 0,
++                        max_array_layers: 0,
++                        sample_counts: 0,
++                        max_resource_size: 0,
++                    }),
++                }
++            }
++            Request::GetFormatProperties { format } => {
++                let p = unsafe {
++                    self.engine.instance.get_physical_device_format_properties(
++                        self.engine.physical_device,
++                        vk::Format::from_raw(format as i32),
++                    )
++                };
++                Ok(Response::FormatProperties {
++                    linear_tiling_features: p.linear_tiling_features.as_raw(),
++                    optimal_tiling_features: p.optimal_tiling_features.as_raw(),
++                    buffer_features: p.buffer_features.as_raw(),
++                })
++            }
+             Request::BindImageMemory {
+                 image_id,
+                 memory_id,
+@@ -4090,6 +4146,21 @@ impl MockSession {
+                 }
+                 Response::Success
+             }
++            Request::GetImageFormatProperties { .. } => Response::ImageFormatProperties {
++                result: 0,
++                max_extent_width: 16384,
++                max_extent_height: 16384,
++                max_extent_depth: 2048,
++                max_mip_levels: 15,
++                max_array_layers: 2048,
++                sample_counts: 0xf,
++                max_resource_size: 1 << 31,
++            },
++            Request::GetFormatProperties { .. } => Response::FormatProperties {
++                linear_tiling_features: 0,
++                optimal_tiling_features: 0,
++                buffer_features: 0,
++            },
+             Request::ResetDescriptorPool { pool_id } => {
+                 let removed: Vec<u64> = self
+                     .descriptor_set_pools
+diff --git a/crates/wire/src/types.rs b/crates/wire/src/types.rs
+index 655b0b4..914a687 100644
+--- a/crates/wire/src/types.rs
++++ b/crates/wire/src/types.rs
+@@ -2766,6 +2766,18 @@ pub enum Request {
+     ResetDescriptorPool {
+         pool_id: u64,
+     },
++    /// vkGetPhysicalDeviceImageFormatProperties. Appended last for index stability.
++    GetImageFormatProperties {
++        format: u32,
++        image_type: u32,
++        tiling: u32,
++        usage: u32,
++        flags: u32,
++    },
++    /// vkGetPhysicalDeviceFormatProperties. Appended last for index stability.
++    GetFormatProperties {
++        format: u32,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -2848,4 +2860,22 @@ pub enum Response {
+         result: VkResultCode,
+         frame: FramePacket,
+     },
++    /// Reply to `Request::GetImageFormatProperties`. Appended last for index stability.
++    ImageFormatProperties {
++        /// Raw VkResult: 0 success, negative on error (e.g. ERROR_FORMAT_NOT_SUPPORTED).
++        result: i32,
++        max_extent_width: u32,
++        max_extent_height: u32,
++        max_extent_depth: u32,
++        max_mip_levels: u32,
++        max_array_layers: u32,
++        sample_counts: u32,
++        max_resource_size: u64,
++    },
++    /// Reply to `Request::GetFormatProperties`. Appended last for index stability.
++    FormatProperties {
++        linear_tiling_features: u32,
++        optimal_tiling_features: u32,
++        buffer_features: u32,
++    },
+ }
+-- 
+2.34.1
+

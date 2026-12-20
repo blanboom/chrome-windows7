@@ -1,0 +1,34 @@
+From 7418379f417e32815601bd78fd4d73c2c0a7799c Mon Sep 17 00:00:00 2001
+From: Blanboom <mmxxzz6@gmail.com>
+Date: Wed, 16 Dec 2026 17:41:20 +0000
+Subject: [PATCH 06/11] Instrument instance/device creation entry points for
+ guest-side diagnosis
+
+Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+---
+ crates/icd/src/dispatch/instance.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/icd/src/dispatch/instance.rs b/crates/icd/src/dispatch/instance.rs
+index 0a795c2..153c649 100644
+--- a/crates/icd/src/dispatch/instance.rs
++++ b/crates/icd/src/dispatch/instance.rs
+@@ -425,6 +425,7 @@ pub unsafe extern "system" fn vkEnumeratePhysicalDevices(
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
+ 
++    crate::client::file_log("vkEnumeratePhysicalDevices enter");
+     // SAFETY: caller passed a valid instance handle
+     let inst = InstanceDispatchable::from_vk_mut(instance);
+     let count = 1u32;
+@@ -1249,6 +1250,7 @@ pub unsafe extern "system" fn vkCreateDevice(
+     _p_allocator: *const ash::vk::AllocationCallbacks,
+     p_device: *mut ash::vk::Device,
+ ) -> ash::vk::Result {
++    crate::client::file_log("vkCreateDevice enter");
+     if physical_device.is_null() || p_create_info.is_null() || p_device.is_null() {
+         return ash::vk::Result::ERROR_INITIALIZATION_FAILED;
+     }
+-- 
+2.34.1
+

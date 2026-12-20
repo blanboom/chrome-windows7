@@ -60,10 +60,12 @@ POST_STUB = bytes.fromhex(
 ) + STUB
 
 # File offsets of PreProcessData and PostProcessData in the branded
-# 159.0.8154.59 elevation_service.exe, with their original prologue bytes.
+# 159.0.8154.113 elevation_service.exe, with their original prologue bytes.
+# (Re-derived per version by fingerprinting original function tails in the
+# previously patched binary and cross-validating the prologue bytes.)
 PATCHES = {
-    0x58AE0: bytes.fromhex("4157415641554154"),  # PreProcessData
-    0x59220: bytes.fromhex("4157415656575348"),  # PostProcessData
+    0x57B80: bytes.fromhex("4157415641554154"),  # PreProcessData
+    0x582C0: bytes.fromhex("4157415656575348"),  # PostProcessData
 }
 
 
@@ -71,7 +73,7 @@ def patch(path):
     with open(path, "r+b") as file:
         data = bytearray(file.read())
     for offset, prologue in PATCHES.items():
-        stub = POST_STUB if offset == 0x59220 else STUB
+        stub = POST_STUB if offset == 0x582C0 else STUB
         current = bytes(data[offset:offset + len(prologue)])
         if current == stub[:len(prologue)]:
             continue  # Already patched.
