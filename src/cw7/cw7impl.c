@@ -50,7 +50,19 @@ int _tls_index = 0;
    browser, GPU and renderer processes all get the same default state - no
    command-line propagation needed. */
 
+static int cw7_debug_enabled_early(void) {
+    static int v = -1;
+    if (v < 0) {
+        char b[8];
+        DWORD n = GetEnvironmentVariableA("CW7_DEBUG", b, sizeof(b));
+        v = (n > 0 && b[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+
 static void cw7_dbg_log(const char *tag, ULONG_PTR a, ULONG_PTR b) {
+    if (!cw7_debug_enabled_early())
+        return;
     HANDLE f = CreateFileA("C:\\w7k32-patch.log", GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
@@ -304,12 +316,71 @@ static DWORD WINAPI cw7_webnn_patch_thread(void *unused) {
     return 0;
 }
 
+#ifdef CW7_PRELOAD_SHIMS
+/* Sandboxed renderers cannot open new files under the install tree once the
+   sandbox locks down, so every shim a delay-load might resolve by name must
+   already be mapped in-process: the loader then satisfies LoadLibrary from
+   the loaded-module list without touching disk. w7k32 is the proxy kernel32
+   imported by every chrome process at startup, long before lockdown, so this
+   is the one place that covers browser, GPU, renderer and utility processes
+   alike. Loading the shims here replaces mirroring them into System32. */
+static void cw7_preload_shims(void) {
+    wchar_t dir[MAX_PATH];
+    HMODULE self = 0;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)&cw7_preload_shims, &self))
+        return;
+    DWORD n = GetModuleFileNameW(self, dir, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return;
+    wchar_t *slash = dir + n;
+    while (slash > dir && slash[-1] != L'\\')
+        --slash;
+    *slash = 0;
+    static const wchar_t *fixed[] = {
+        L"bcryptprimitives.dll", L"bprorig.dll", L"dcomp.dll", L"d3d12.dll",
+    };
+    for (int i = 0; i < 4; ++i) {
+        wchar_t path[MAX_PATH];
+        lstrcpyW(path, dir);
+        lstrcatW(path, L"\\");
+        lstrcatW(path, fixed[i]);
+        LoadLibraryW(path); /* absence or failure is fine: nothing needed it */
+    }
+    wchar_t pat[MAX_PATH];
+    lstrcpyW(pat, dir);
+    lstrcatW(pat, L"\\w7*.dll");
+    WIN32_FIND_DATAW fd;
+    HANDLE scan = FindFirstFileW(pat, &fd);
+    if (scan == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        wchar_t path[MAX_PATH];
+        lstrcpyW(path, dir);
+        lstrcatW(path, L"\\");
+        lstrcatW(path, fd.cFileName);
+        LoadLibraryW(path);
+    } while (FindNextFileW(scan, &fd));
+    FindClose(scan);
+}
+#endif
+
 BOOL WINAPI DllMainCRTStartup(void *h, unsigned long reason, void *r) {
     (void)h; (void)r;
     if (reason == DLL_PROCESS_ATTACH) {
+#ifdef CW7_PRELOAD_SHIMS
+        cw7_preload_shims();
+        /* The memory scan is process-global, so a single thread in w7k32
+           (the shim guaranteed to load in every chrome process) suffices.
+           Running it in every cw7impl-based dll would multiply the scan
+           cost by the preload count in each renderer. */
         HANDLE t = CreateThread(0, 0, cw7_webnn_patch_thread, 0, 0, 0);
         if (t)
             CloseHandle(t);
+#endif
     }
     return 1;
 }

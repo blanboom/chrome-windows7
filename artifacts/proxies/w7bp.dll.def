@@ -1,9 +1,9 @@
 LIBRARY w7bp
 EXPORTS
     ProcessPrng=cw7_ProcessPrng
-    GetHashInterface=bcryptprimitives.GetHashInterface
-    GetCipherInterface=bcryptprimitives.GetCipherInterface
-    GetRngInterface=bcryptprimitives.GetRngInterface
-    GetAsymmetricEncryptionInterface=bcryptprimitives.GetAsymmetricEncryptionInterface
-    GetSecretAgreementInterface=bcryptprimitives.GetSecretAgreementInterface
-    GetSignatureInterface=bcryptprimitives.GetSignatureInterface
+    GetHashInterface=bprorig.GetHashInterface
+    GetCipherInterface=bprorig.GetCipherInterface
+    GetRngInterface=bprorig.GetRngInterface
+    GetAsymmetricEncryptionInterface=bprorig.GetAsymmetricEncryptionInterface
+    GetSecretAgreementInterface=bprorig.GetSecretAgreementInterface
+    GetSignatureInterface=bprorig.GetSignatureInterface

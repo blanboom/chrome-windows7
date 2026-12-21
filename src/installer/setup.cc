@@ -345,60 +345,63 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     for (auto dest : {stage, stage + L"\\" + kVersion})
         Check(CopyFileW((wstring(system) + L"\\version.dll").c_str(),
                         (dest + L"\\verorig.dll").c_str(), TRUE));
-    // Delay-loaded shim DLLs (w7bp.dll for ProcessPrng, the api-ms-win-core
-    // apiset implementations) are resolved by name long after renderer sandbox
-    // lockdown. Sandboxed renderers cannot open new files under the install
-    // tree at that point, so the lookup fails with ERROR_MOD_NOT_FOUND and the
-    // delay-load failure hook crashes the tab (int3 in HandleDelayLoadFailure-
-    // Common). System32 stays readable inside the sandbox, so mirror every
-    // runtime shim there. version.dll is deliberately excluded: placing it in
-    // System32 would hijack version.dll resolution system-wide.
-    // Remove legacy shim files from pre-v23 installs: the api-ms-*.dll copies
-    // are unreferenced since imports are rewritten to w7* names. Leftovers
-    // would keep interfering with module resolution. bcryptprimitives.dll is
-    // deliberately NOT removed: chrome_elf resolves ProcessPrng from it by
-    // module name at startup and int3-dies when it is absent; the shipped
-    // copy is the complete shim that forwards all six CNG getters to the
-    // real system library.
-    for (auto dest : {stage, stage + L"\\" + kVersion}) {
-        WIN32_FIND_DATAW legacy;
-        HANDLE scan = FindFirstFileW((dest + L"\\api-ms-win-*.dll").c_str(), &legacy);
+    // No shim is ever mirrored into System32: w7k32 (the proxy kernel32
+    // present in every chrome process) preloads every shim from the install
+    // tree before sandbox lockdown, so delay-load resolution after lockdown
+    // is served from the loaded-module list without touching disk. Older
+    // installers did mirror w7*.dll (and, when absent, dcomp/d3d12) into
+    // System32; remove those copies now. dcomp.dll/d3d12.dll are deleted
+    // only when byte-identical to the shipped shim, since third-party
+    // software could legitimately place its own builds there.
+    const wstring vdir = stage + L"\\" + kVersion;
+    for (auto legacy_name : {L"api-ms-win-core-handle-l1-1-0.dll",
+                             L"api-ms-win-core-realtime-l1-1-1.dll",
+                             L"api-ms-win-core-synch-l1-2-0.dll",
+                             L"api-ms-win-core-winrt-l1-1-0.dll",
+                             L"api-ms-win-core-winrt-string-l1-1-0.dll",
+                             L"api-ms-win-power-base-l1-1-0.dll",
+                             L"api-ms-win-power-setting-l1-1-0.dll",
+                             L"api-ms-win-shcore-scaling-l1-1-1.dll"}) {
+        // These names exist on no stock Win7 (api sets are Win8+, and the
+        // vcredist crt uses api-ms-win-crt-* names), so they can only be
+        // leftovers of pre-v23 installers.
+        DeleteFileW((wstring(system) + L"\\" + legacy_name).c_str());
+    }
+    {
+        WIN32_FIND_DATAW stale;
+        HANDLE scan = FindFirstFileW((wstring(system) + L"\\w7*.dll").c_str(), &stale);
         if (scan != INVALID_HANDLE_VALUE) {
             do {
-                if (!(legacy.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                    DeleteFileW((dest + L"\\" + legacy.cFileName).c_str());
-            } while (FindNextFileW(scan, &legacy));
+                if (!(stale.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    DeleteFileW((wstring(system) + L"\\" + stale.cFileName).c_str());
+            } while (FindNextFileW(scan, &stale));
             FindClose(scan);
         }
     }
-    const wstring vdir = stage + L"\\" + kVersion;
-    // Only w7*.dll names are mirrored: they collide with nothing else on the
-    // system, whereas api-ms-* names in System32 would make third-party
-    // software (Electron, Qt) detect Win8+ APIs that do not actually work.
-    for (auto pattern : {L"w7*.dll"}) {
-        WIN32_FIND_DATAW found;
-        HANDLE scan = FindFirstFileW((vdir + L"\\" + pattern).c_str(), &found);
-        if (scan == INVALID_HANDLE_VALUE)
-            continue;
-        do {
-            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                // Overwrite stale copies of our own shims (in-use files
-                // silently fail, degrading to the old no-overwrite behavior).
-                CopyFileW((vdir + L"\\" + found.cFileName).c_str(),
-                          (wstring(system) + L"\\" + found.cFileName).c_str(), TRUE);
-                Check(PathFileExistsW((wstring(system) + L"\\" + found.cFileName).c_str()));
-            }
-        } while (FindNextFileW(scan, &found));
-        FindClose(scan);
-    }
-    // dcomp.dll/d3d12.dll are likewise delay-loaded and absent on stock Win7;
-    // their names match no shim pattern, so mirror them explicitly.
     for (auto name : {L"dcomp.dll", L"d3d12.dll"}) {
-        if (PathFileExistsW((vdir + L"\\" + name).c_str())) {
-            CopyFileW((vdir + L"\\" + name).c_str(),
-                      (wstring(system) + L"\\" + name).c_str(), FALSE);
-            Check(PathFileExistsW((wstring(system) + L"\\" + name).c_str()));
+        wstring sys_copy = wstring(system) + L"\\" + name;
+        wstring new_copy = vdir + L"\\" + name;
+        HANDLE a = CreateFileW(sys_copy.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE b = CreateFileW(new_copy.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE) {
+            DWORD sa = GetFileSize(a, nullptr), sb = GetFileSize(b, nullptr);
+            bool same = sa == sb && sa != INVALID_FILE_SIZE;
+            if (same) {
+                unsigned char ba[4096], bb[4096];
+                DWORD ra = 1, rb = 1;
+                while (same && ra && rb) {
+                    same = ReadFile(a, ba, sizeof(ba), &ra, nullptr) &&
+                           ReadFile(b, bb, sizeof(bb), &rb, nullptr) &&
+                           ra == rb && memcmp(ba, bb, ra) == 0;
+                }
+            }
+            if (same)
+                DeleteFileW(sys_copy.c_str());
         }
+        if (a != INVALID_HANDLE_VALUE) CloseHandle(a);
+        if (b != INVALID_HANDLE_VALUE) CloseHandle(b);
     }
     MakeDir(stage + L"\\Installer");
     Check(CopyFileW(Self().c_str(), (stage + L"\\Installer\\setup.exe").c_str(), TRUE));
