@@ -348,23 +348,29 @@ static void cw7_preload_shims(void) {
         lstrcatW(path, fixed[i]);
         LoadLibraryW(path); /* absence or failure is fine: nothing needed it */
     }
-    wchar_t pat[MAX_PATH];
-    lstrcpyW(pat, dir);
-    lstrcatW(pat, L"\\w7*.dll");
-    WIN32_FIND_DATAW fd;
-    HANDLE scan = FindFirstFileW(pat, &fd);
-    if (scan == INVALID_HANDLE_VALUE)
-        return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+    /* Two scans: chrome's own w7* shims, and the apiset-named copies that
+       third-party binaries loaded at runtime (gpu-mesh vulkan ICD, dawn
+       internals) import by their original contract names. */
+    static const wchar_t *patterns[] = { L"\\w7*.dll", L"\\api-ms-win-*.dll" };
+    for (int pi = 0; pi < 2; ++pi) {
+        wchar_t pat[MAX_PATH];
+        lstrcpyW(pat, dir);
+        lstrcatW(pat, patterns[pi]);
+        WIN32_FIND_DATAW fd;
+        HANDLE scan = FindFirstFileW(pat, &fd);
+        if (scan == INVALID_HANDLE_VALUE)
             continue;
-        wchar_t path[MAX_PATH];
-        lstrcpyW(path, dir);
-        lstrcatW(path, L"\\");
-        lstrcatW(path, fd.cFileName);
-        LoadLibraryW(path);
-    } while (FindNextFileW(scan, &fd));
-    FindClose(scan);
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            wchar_t path[MAX_PATH];
+            lstrcpyW(path, dir);
+            lstrcatW(path, L"\\");
+            lstrcatW(path, fd.cFileName);
+            LoadLibraryW(path);
+        } while (FindNextFileW(scan, &fd));
+        FindClose(scan);
+    }
 }
 #endif
 
