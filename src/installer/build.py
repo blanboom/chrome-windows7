@@ -220,7 +220,6 @@ def stage(work, offline):
         "w7t.dll": [cw7 / "cw7impl.c", proxies / "w7t.dll.def"],
         "w7uen.dll": [cw7 / "cw7impl.c", proxies / "w7uen.dll.def"],
         "w7uia.dll": [cw7 / "cw7impl.c", proxies / "w7uia.dll.def"],
-        "w7w32.dll": [cw7 / "cw7impl.c", proxies / "w7w32.dll.def"],
         "w7wh.dll": [cw7 / "cw7impl.c", proxies / "w7wh.dll.def"],
     }
     for name, inputs in rebuild.items():
