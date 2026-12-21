@@ -237,10 +237,16 @@ def stage(work, offline):
     shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
     shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
-        # Only the w7*-named shims ship: every api-ms-* import is rewritten
-        # to those names, so the apiset-named copies are dead weight and must
+        # The w7*-named shims serve chrome's rewritten imports. The apiset-
+        # named copies are NOT dead weight: third-party binaries chrome loads
+        # at runtime (the gpu-mesh vulkan ICD, dawn/litert internals) import
+        # the api-ms-* contract names directly, and post-lockdown sandboxed
+        # processes cannot open new files - the preloaded in-memory copies
+        # (see cw7_preload_shims) are what resolves them. They must still
         # never reach System32 where they would fake Win8+ API availability
         # for unrelated software.
+        for file in proxies.glob("api-ms-win-*.dll"):
+            shutil.copyfile(file, dest / file.name)
         for file in proxies.glob("w7*.dll"):
             if file.name not in rebuild:
                 shutil.copyfile(file, dest / file.name)
