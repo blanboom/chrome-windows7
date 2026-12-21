@@ -36,3 +36,11 @@ EXPORTS
     StgCreateDocfileOnILockBytes=ole32.StgCreateDocfileOnILockBytes
     StringFromCLSID=ole32.StringFromCLSID
     StringFromGUID2=ole32.StringFromGUID2
+    CoAddRefServerProcess=ole32.CoAddRefServerProcess
+    CoDisconnectObject=ole32.CoDisconnectObject
+    CoGetCallContext=ole32.CoGetCallContext
+    CoInitializeSecurity=ole32.CoInitializeSecurity
+    CoRegisterClassObject=ole32.CoRegisterClassObject
+    CoReleaseServerProcess=ole32.CoReleaseServerProcess
+    CoResumeClassObjects=ole32.CoResumeClassObjects
+    CoRevokeClassObject=ole32.CoRevokeClassObject
