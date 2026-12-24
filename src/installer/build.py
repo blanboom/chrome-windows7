@@ -181,6 +181,14 @@ def stage(work, offline):
     shutil.copyfile(litert, litert_in_tree)
     patch_imports(str(litert_in_tree))
 
+    # Trim locale resources to the user's set (saves ~43 MB of package size).
+    locales = version / "Locales"
+    if locales.exists():
+        keep = {"en-US.pak", "en-GB.pak", "zh-CN.pak", "zh-TW.pak"}
+        for pak in locales.glob("*.pak"):
+            if pak.name not in keep:
+                pak.unlink()
+
     # Windows copies this helper alone into each web app's profile directory.
     # The Chrome 159 launcher imports WinRT and cannot load there on Win7.
     subprocess.run([CXX, "-std=c++20", "-static", "-Os", "-s", "-municode", "-mwindows",
@@ -198,11 +206,21 @@ def stage(work, offline):
     zig_lib = Path(json.loads(subprocess.check_output(["zig", "env"]))["lib_dir"]).resolve()
     cw7 = ROOT / "src/cw7"
     rebuild = {
-        "w7k32.dll": [cw7 / "cw7impl.c", proxies / "w7k32.dll.def"],
+        "w7k32.dll": [cw7 / "cw7impl.c", proxies / "w7k32.dll.def", "-DCW7_PRELOAD_SHIMS"],
         "w7u32.dll": [cw7 / "cw7impl.c", proxies / "w7u32.dll.def",
                       "-DCW7_USER32", "-luser32", "-lcomctl32"],
         "w7nt.dll": [cw7 / "w7nt.c", cw7 / "w7nt.def", "-lntdll"],
         "w7bp.dll": [cw7 / "cw7impl.c", proxies / "w7bp.dll.def"],
+        "w7a32.dll": [cw7 / "cw7impl.c", proxies / "w7a32.dll.def"],
+        "w7o.dll": [cw7 / "cw7impl.c", proxies / "w7o.dll.def"],
+        "w7h10.dll": [cw7 / "w7h10.c", cw7 / "w7h10.def"],
+        "w7sc20.dll": [cw7 / "w7sc20.c", cw7 / "w7sc20.def"],
+        "w7mf.dll": [cw7 / "cw7impl.c", proxies / "w7mf.dll.def"],
+        "w7n32.dll": [cw7 / "cw7impl.c", proxies / "w7n32.dll.def"],
+        "w7t.dll": [cw7 / "cw7impl.c", proxies / "w7t.dll.def"],
+        "w7uen.dll": [cw7 / "cw7impl.c", proxies / "w7uen.dll.def"],
+        "w7uia.dll": [cw7 / "cw7impl.c", proxies / "w7uia.dll.def"],
+        "w7wh.dll": [cw7 / "cw7impl.c", proxies / "w7wh.dll.def"],
     }
     for name, inputs in rebuild.items():
         subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-shared", "-nostdlib",
@@ -218,10 +236,16 @@ def stage(work, offline):
     shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
     shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
-        # Only the w7*-named shims ship: every api-ms-* import is rewritten
-        # to those names, so the apiset-named copies are dead weight and must
+        # The w7*-named shims serve chrome's rewritten imports. The apiset-
+        # named copies are NOT dead weight: third-party binaries chrome loads
+        # at runtime (the gpu-mesh vulkan ICD, dawn/litert internals) import
+        # the api-ms-* contract names directly, and post-lockdown sandboxed
+        # processes cannot open new files - the preloaded in-memory copies
+        # (see cw7_preload_shims) are what resolves them. They must still
         # never reach System32 where they would fake Win8+ API availability
         # for unrelated software.
+        for file in proxies.glob("api-ms-win-*.dll"):
+            shutil.copyfile(file, dest / file.name)
         for file in proxies.glob("w7*.dll"):
             if file.name not in rebuild:
                 shutil.copyfile(file, dest / file.name)
@@ -234,6 +258,10 @@ def stage(work, offline):
         # CNG interface getters to the real system library, so nothing is
         # shadowed, while ProcessPrng keeps chrome_elf alive.
         shutil.copyfile(work / "w7bp.dll", dest / "bcryptprimitives.dll")
+        # Forward target for the six CNG interface getters: the genuine Win7
+        # system library under a non-shadowed name, so the app-dir shim cannot
+        # self-recurse.
+        shutil.copyfile(proxies / "bprorig.dll", dest / "bprorig.dll")
         for name in ("dcomp.dll", "d3d12.dll"):
             shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
         shutil.copy(work / "version.dll", dest)
