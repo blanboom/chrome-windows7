@@ -224,9 +224,11 @@ def patch(path):
         # Behavioral-core shims intercept Win7-incompatible semantics even
         # when the function exists natively (GetCommandLineW switch injection,
         # InitializeCriticalSectionEx flags, CloseHandle tolerance, the Aero
-        # frame subclassing in user32). They must rewrite regardless.
+        # frame subclassing in user32, advapi32's CreateProcessAsUserW which
+        # must strip Win8+ STARTUPINFOEX attributes or every sandboxed child
+        # fails to launch). They must rewrite regardless.
         behavioral = modname in (b'kernel32.dll', b'user32.dll', b'ws2_32.dll',
-                                 b'dwrite.dll') or is_chrome_exe_ntdll
+                                 b'dwrite.dll', b'advapi32.dll') or is_chrome_exe_ntdll
         if not missing and not unmapped_apiset and target is None:
             continue  # nothing imported at all through a proxy mapping
         if not missing and not behavioral:
