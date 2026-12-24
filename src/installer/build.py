@@ -129,6 +129,8 @@ def stage(work, offline):
     patch_ua_platform = runpy.run_path(str(ROOT / "src/cw7/patch-ua-platform.py"))["patch_ua_platform"]
     patch_critsec_mod = runpy.run_path(str(ROOT / "src/cw7/patch-critsec-flags.py"))
     patch_webgpu_luid = runpy.run_path(str(ROOT / "src/cw7/patch-webgpu-luid.py"))["patch"]
+    patch_titlebar = runpy.run_path(str(ROOT / "src/cw7/patch-titlebar-alpha.py"))["patch"]
+    fix_checksum = runpy.run_path(str(ROOT / "src/cw7/fix-checksum.py"))["fix"]
     for file in app.rglob("*"):
         if file.suffix.lower() in {".exe", ".dll"}:
             patch_pe(file)
@@ -157,6 +159,14 @@ def stage(work, offline):
             # WebGPU hard-requires an ANGLE-D3D11 LUID on Windows; skip the
             # chaining block so Vulkan/D3D11-DXVK enumeration can proceed.
             file.write_bytes(patch_webgpu_luid(file.read_bytes(), str(file)))
+            # Win7 Aero shows a 1px dark accent-border line at y=0 of the
+            # restored titlebar (the blend alpha is sourced for a Win10 frame
+            # that does not exist here). Zero the alpha byte.
+            patch_titlebar(str(file))
+        # Every binary patch above leaves OptionalHeader.CheckSum stale;
+        # correct checksums keep loaders and enterprise AV engines happy.
+        if file.suffix.lower() in {".exe", ".dll"}:
+            fix_checksum(str(file))
 
     # Replace the bundled LiteRT WebGPU accelerator with the current upstream
     # prebuilt. Chrome 159 vendors a build whose ml-drift elementwise kernels
@@ -180,6 +190,7 @@ def stage(work, offline):
     litert_in_tree = version / "libLiteRtWebGpuAccelerator.dll"
     shutil.copyfile(litert, litert_in_tree)
     patch_imports(str(litert_in_tree))
+    fix_checksum(str(litert_in_tree))
 
     # Trim locale resources to the user's set (saves ~43 MB of package size).
     locales = version / "Locales"
@@ -236,16 +247,10 @@ def stage(work, offline):
     shutil.copyfile(work / "w7dw.dll", app / "w7dw.dll")
     shutil.copyfile(work / "w7dw.dll", version / "w7dw.dll")
     for dest in (app, version):
-        # The w7*-named shims serve chrome's rewritten imports. The apiset-
-        # named copies are NOT dead weight: third-party binaries chrome loads
-        # at runtime (the gpu-mesh vulkan ICD, dawn/litert internals) import
-        # the api-ms-* contract names directly, and post-lockdown sandboxed
-        # processes cannot open new files - the preloaded in-memory copies
-        # (see cw7_preload_shims) are what resolves them. They must still
-        # never reach System32 where they would fake Win8+ API availability
-        # for unrelated software.
-        for file in proxies.glob("api-ms-win-*.dll"):
-            shutil.copyfile(file, dest / file.name)
+        # Only w7*-named shims ship in the package (P1-6): with hardware
+        # WebGPU/WebNN out of scope there is no in-tree consumer of the
+        # api-ms-* contract-named copies (the gpu-mesh ICD was their only
+        # user, and its copies ship with the driver itself).
         for file in proxies.glob("w7*.dll"):
             if file.name not in rebuild:
                 shutil.copyfile(file, dest / file.name)
@@ -265,6 +270,15 @@ def stage(work, offline):
         for name in ("dcomp.dll", "d3d12.dll"):
             shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
         shutil.copy(work / "version.dll", dest)
+    # Checksums for every self-built shim (zig/mingw emit no valid checksum).
+    for file in app.rglob("*"):
+        if file.suffix.lower() in {".exe", ".dll"} and file.name.lower().startswith(
+                ("w7", "version.", "bcryptprimitives", "bprorig", "dcomp", "d3d12")):
+            fix_checksum(str(file))
+    # Static release gates (spec section 4): fail the build on any violation.
+    gates = runpy.run_path(str(HERE / "gates.py"))["main"]
+    if gates(str(app)) != 0:
+        raise ValueError("static release gates failed")
     return app
 
 

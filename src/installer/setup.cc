@@ -5,6 +5,7 @@
 #include <setupapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
 #include <string>
 #include "payload.h"
 
@@ -169,6 +170,77 @@ void UnregisterElevationService() {
         RegDeleteValueW(key, kElevationService.c_str());
         RegCloseKey(key);
     }
+}
+
+
+// P1-5: upgrades must not race a running browser: replacing binaries under a
+// live chrome.exe leaves renderers on mixed DLL generations. Poll the
+// process list until every chrome.exe has exited (bounded so a hung process
+// fails the install cleanly rather than deadlocking it).
+bool ChromeRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return false;
+    PROCESSENTRY32W entry{sizeof(entry)};
+    bool found = false;
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (!_wcsicmp(entry.szExeFile, L"chrome.exe")) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+void WaitForChromeExit() {
+    for (int i = 0; i < 240 && ChromeRunning(); ++i)
+        Sleep(500);
+    if (ChromeRunning())
+        throw static_cast<DWORD>(ERROR_BUSY);
+}
+
+void StopElevationService() {
+    if (SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        if (SC_HANDLE service = OpenServiceW(manager, kElevationService.c_str(),
+                                             SERVICE_STOP | SERVICE_QUERY_STATUS)) {
+            SERVICE_STATUS status{};
+            ControlService(service, SERVICE_CONTROL_STOP, &status);
+            for (int i = 0; i < 60; ++i) {
+                if (!QueryServiceStatus(service, &status) ||
+                    status.dwCurrentState == SERVICE_STOPPED)
+                    break;
+                Sleep(500);
+            }
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(manager);
+    }
+}
+
+// Win7's default 30s SCM pipe timeout loses races against slow mechanical
+// disks (Error 1053), which in turn breaks OSCrypt v20 startup. Raise the
+// floor to 120s; never lower an admin-configured value.
+void RaiseServicePipeTimeout() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\CurrentControlSet\Control", 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    DWORD value = 0, size = sizeof(value), type = 0;
+    bool write = true;
+    if (RegQueryValueExW(key, L"ServicesPipeTimeout", nullptr, &type,
+                         reinterpret_cast<BYTE*>(&value), &size) == ERROR_SUCCESS &&
+        type == REG_DWORD && value >= 120000)
+        write = false;
+    if (write) {
+        DWORD want = 120000;
+        RegSetValueExW(key, L"ServicesPipeTimeout", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&want), sizeof(want));
+    }
+    RegCloseKey(key);
 }
 
 void Shortcut(const wstring& path, const wstring& exe) {
@@ -419,6 +491,11 @@ void Install(const wstring& root, const wstring& source, IProgressDialog* dialog
             RemoveTree(dir);
     Check(CreateDirectoryW(stage.c_str(), nullptr));
     bool existing = PathFileExistsW(app.c_str());
+    if (existing) {
+        WaitForChromeExit();
+        StopElevationService();
+    }
+    RaiseServicePipeTimeout();
     try {
         Extract(source, stage, dialog);
         if (existing)

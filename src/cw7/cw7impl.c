@@ -36,20 +36,9 @@ char *strchr(const char *s, int c) {
 }
 
 int _tls_index = 0;
-/* ------- WebNN default-enable memory patcher -------
-   Chromium compiles WebMachineLearningNeuralNetwork disabled-by-default, yet
-   the full pipeline works on Win7 (ORT fails without WinAppRuntime and
-   Chromium falls back to the portable LiteRT/TFLite backend - numerically
-   verified end-to-end on Win7). Command-line feature flags are not acceptable
-   here: Chrome must keep its stock invocation. Instead flip the Feature
-   object's default state in memory. chrome.dll keeps a {name-string,
-   feature-object} pair table in .rdata; the object layout begins with
-   {const char* name; int default_state}. The object is zero-initialized in
-   the image and filled by dynamic initialization, so the scan validates the
-   name field before writing. This proxy loads into every chrome process, so
-   browser, GPU and renderer processes all get the same default state - no
-   command-line propagation needed. */
-
+/* P1-3: all disk logging is compiled out of release builds. Defining
+   CW7_DEBUG_LOGGING restores the debug-only helpers for diagnostics. */
+#ifdef CW7_DEBUG_LOGGING
 static int cw7_debug_enabled_early(void) {
     static int v = -1;
     if (v < 0) {
@@ -82,239 +71,7 @@ static void cw7_dbg_log(const char *tag, ULONG_PTR a, ULONG_PTR b) {
     WriteFile(f, buf, n, &w, 0);
     CloseHandle(f);
 }
-static int cw7_scan_patch_webnn(const unsigned char *base, SIZE_T size) {
-    static const char needle[] = "WebMachineLearningNeuralNetwork";
-    const SIZE_T nlen = sizeof(needle) - 1;
-    int patched = 0;
-    MEMORY_BASIC_INFORMATION mbi;
-    unsigned char *addr = (unsigned char *)base;
-    unsigned char *end = base + size;
-    const unsigned char *strs[8];
-    int nstr = 0;
-    /* pass 1: locate ALL copies of the feature name string - the binary
-       contains more than one Feature object under this name. */
-    while (addr < end && nstr < 8) {
-        if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi))
-            break;
-        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) != PAGE_NOACCESS &&
-            !(mbi.Protect & PAGE_GUARD)) {
-            const unsigned char *p = (const unsigned char *)mbi.BaseAddress;
-            SIZE_T n = mbi.RegionSize;
-            for (SIZE_T i = 0; i + nlen <= n; ++i) {
-                if (p[i] == 'W') {
-                    SIZE_T k = 0;
-                    while (k < nlen && p[i + k] == (unsigned char)needle[k])
-                        ++k;
-                    if (k == nlen) {
-                        int dup = 0;
-                        for (int d = 0; d < nstr; ++d)
-                            if (strs[d] == p + i)
-                                dup = 1;
-                        if (!dup) {
-                            strs[nstr++] = p + i;
-                            cw7_dbg_log("STR   ", (ULONG_PTR)(p + i), nstr);
-                        }
-                    }
-                }
-            }
-        }
-        addr = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
-    }
-    if (!nstr) {
-        cw7_dbg_log("NOSTR ", 0, 0);
-        return 0;
-    }
-    /* pass 2: the Feature object IS the 16-byte struct whose first qword is
-       the name pointer: {const char* name; void* tagged_state}. tagged_state
-       points into the shared FeatureStateStorage at an offset equal to the
-       feature's default state (0 here since WebNN is disabled-by-default),
-       so it is already the exact cache word address. Write the packed cache:
-       bit24 = resolved-enabled, bit25 = explicit-override, low16 = caching
-       context 1 (the main FeatureList context). The explicit-override bit is
-       what content/child/runtime_features.cc requires to propagate the state
-       into the Blink runtime feature (kSetOnlyIfOverridden), so this single
-       write covers navigator.ml exposure, the browser service binding and
-       the GPU-process feature status at once. */
-    addr = (unsigned char *)base;
-    while (addr < end) {
-        if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi))
-            break;
-        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) != PAGE_NOACCESS &&
-            !(mbi.Protect & PAGE_GUARD)) {
-            unsigned char *p = (unsigned char *)mbi.BaseAddress;
-            SIZE_T n = mbi.RegionSize;
-            for (SIZE_T i = 0; i + 16 <= n; i += 8) {
-                const unsigned char *hitname =
-                    *(const unsigned char **)(p + i);
-                int isname = 0;
-                for (int d = 0; d < nstr; ++d)
-                    if (hitname == strs[d])
-                        isname = 1;
-                if (isname) {
-                    unsigned char *tagged = *(unsigned char **)(p + i + 8);
-                    cw7_dbg_log("OBJ   ", (ULONG_PTR)(p + i), (ULONG_PTR)tagged);
-                    unsigned char *storage =
-                        (unsigned char *)((ULONG_PTR)tagged & ~(ULONG_PTR)3);
-                    MEMORY_BASIC_INFORMATION smbi;
-                    if (!tagged)
-                        continue;
-                    if (VirtualQuery(storage, &smbi, sizeof(smbi)) != sizeof(smbi))
-                        continue;
-                    if (smbi.State != MEM_COMMIT)
-                        continue;
-                    volatile ULONG_PTR *tagp =
-                        (volatile ULONG_PTR *)(p + i + 8);
-                    if ((*tagp & 3) != 1) {
-                        DWORD tp;
-                        if (VirtualProtect(p + i + 8, 8, PAGE_READWRITE, &tp)) {
-                            *tagp = ((*tagp) | 1);
-                            VirtualProtect(p + i + 8, 8, tp, &tp);
-                        } else {
-                            *tagp = ((*tagp) | 1);
-                        }
-                    }
-                    volatile unsigned *cache = (volatile unsigned *)storage;
-                    unsigned cur = *cache;
-                    unsigned ctx = cur & 0xFFFFu;
-                    unsigned want = (cur | (3u << 24));
-                    if (!ctx)
-                        want |= 1u;
-                    if (cur != want) {
-                        DWORD oldprot;
-                        if (VirtualProtect(storage, 4, PAGE_READWRITE, &oldprot)) {
-                            *cache = want;
-                            VirtualProtect(storage, 4, oldprot, &oldprot);
-                        } else {
-                            *cache = want;
-                        }
-                        cw7_dbg_log("WROTE ", (ULONG_PTR)storage, *cache);
-                    }
-                    ++patched;
-                }
-            }
-        }
-        addr = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
-    }
-    return patched;
-}
-
-static DWORD WINAPI cw7_webnn_patch_thread(void *unused) {
-    (void)unused;
-    HMODULE chrome = 0;
-    /* poll at 1ms: chrome.dll mapping, its static init and ChromeMain's
-       FeatureList init all complete within tens of ms - coarse polling
-       sleeps straight through the patch window. */
-    for (int tries = 0; tries < 60000 && !chrome; ++tries) {
-        chrome = GetModuleHandleW(L"chrome.dll");
-        if (!chrome)
-            Sleep(1);
-    }
-    if (!chrome)
-        return 0;
-    /* image size straight from the PE header; no psapi on win7. */
-    const unsigned char *base = (const unsigned char *)chrome;
-    /* image header pages are always committed for a loaded module */
-    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return 0;
-    const IMAGE_NT_HEADERS64 *nt =
-        (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE)
-        return 0;
-    /* Bound the scan to .rdata + .data: the Feature objects and their name
-       strings live there; skipping .text cuts the scan from ~300MB to ~40MB
-       which matters in renderers where blink init happens quickly. */
-    const IMAGE_SECTION_HEADER *sec =
-        (const IMAGE_SECTION_HEADER *)((const unsigned char *)nt +
-                                       sizeof(IMAGE_NT_HEADERS64));
-    const unsigned char *lo = 0, *hi = 0;
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        char sn[9] = {0};
-        memcpy(sn, sec[i].Name, 8);
-        if (!strcmp(sn, ".rdata") || !strcmp(sn, ".data") ||
-            !strcmp(sn, ".rodata")) {
-            const unsigned char *s = base + sec[i].VirtualAddress;
-            const unsigned char *e = s + sec[i].Misc.VirtualSize;
-            if (!lo || s < lo)
-                lo = s;
-            if (!hi || e > hi)
-                hi = e;
-        }
-    }
-    if (!lo || !hi || hi <= lo)
-        return 0;
-    /* Fast path for the shipped build: chrome.dll 159.0.8154.113 keeps the
-       feature name at rva 0x10c08cd0 and the Feature object at rva
-       0x10c08cf0. Validate the layout signature before trusting it; any
-       mismatch falls back to the full scan so other versions still work. */
-    static const char needle2[] = "WebMachineLearningNeuralNetwork";
-    const unsigned char *fstr = base + 0x10c08cd0;
-    const unsigned char *fobj = base + 0x10c08cf0;
-    int fast_ok = 1;
-    int bad_i = -1;
-    for (int i = 0; i < (int)(sizeof(needle2) - 1); ++i)
-        if (fstr[i] != (unsigned char)needle2[i]) {
-            fast_ok = 0;
-            bad_i = i;
-            break;
-        }
-    cw7_dbg_log("FSIG  ", (ULONG_PTR)fstr, (ULONG_PTR)(bad_i >= 0 ? fstr[bad_i] : 0xFF));
-    if (fast_ok && *(const unsigned char **)fobj != fstr) {
-        cw7_dbg_log("FOBJX ", (ULONG_PTR)fobj, *(const ULONG_PTR *)fobj);
-        fast_ok = 0;
-    }
-    if (fast_ok) {
-        unsigned char *storage =
-            (unsigned char *)((ULONG_PTR)(*(unsigned char **)(fobj + 8)) &
-                              ~(ULONG_PTR)3);
-        /* reapply for the whole startup window: FeatureList may resolve and
-           rewrite the cache at first access, so preserve whatever caching
-           context it stamps (low 16 bits) and only force the state bits. */
-        for (int round = 0; round < 400; ++round) {
-            DWORD oldprot;
-            /* also retag the Feature's default state: tagged_state points
-               into the state storage AT OFFSET = default state, so OR-ing
-               the low bit makes GetDefaultState() report enabled - this
-               covers readers that run before FeatureList registers. */
-            volatile ULONG_PTR *tagp = (volatile ULONG_PTR *)(fobj + 8);
-            if ((*tagp & 3) != 1) {
-                DWORD tp;
-                if (VirtualProtect(fobj + 8, 8, PAGE_READWRITE, &tp)) {
-                    *tagp = ((*tagp) | 1);
-                    VirtualProtect(fobj + 8, 8, tp, &tp);
-                } else {
-                    *tagp = ((*tagp) | 1);
-                }
-            }
-            volatile unsigned *cache = (volatile unsigned *)storage;
-            unsigned cur = *cache;
-            unsigned ctx = cur & 0xFFFFu;
-            unsigned want = (cur | (3u << 24));
-            if (!ctx)
-                want |= 1u;
-            if (cur != want) {
-                if (VirtualProtect(storage, 4, PAGE_READWRITE, &oldprot)) {
-                    *cache = want;
-                    VirtualProtect(storage, 4, oldprot, &oldprot);
-                } else {
-                    *cache = want;
-                }
-                cw7_dbg_log("FASTW", (ULONG_PTR)storage, *cache);
-            }
-            Sleep(1); /* tight reapply: the one-shot gpu status read must
-                          not slip between a re-resolve and our rewrite */
-        }
-    }
-    /* Always run the generic scan too (including after a fast-path hit):
-       the binary holds a second identically-named Feature object (mojom and
-       mojom-blink generated copies) and different call sites reference
-       different objects. */
-    for (int round = 0; round < 100; ++round) {
-        cw7_scan_patch_webnn(lo, (SIZE_T)(hi - lo));
-        Sleep(50);
-    }
-    return 0;
-}
+#endif
 
 #ifdef CW7_PRELOAD_SHIMS
 /* Sandboxed renderers cannot open new files under the install tree once the
@@ -379,13 +136,6 @@ BOOL WINAPI DllMainCRTStartup(void *h, unsigned long reason, void *r) {
     if (reason == DLL_PROCESS_ATTACH) {
 #ifdef CW7_PRELOAD_SHIMS
         cw7_preload_shims();
-        /* The memory scan is process-global, so a single thread in w7k32
-           (the shim guaranteed to load in every chrome process) suffices.
-           Running it in every cw7impl-based dll would multiply the scan
-           cost by the preload count in each renderer. */
-        HANDLE t = CreateThread(0, 0, cw7_webnn_patch_thread, 0, 0, 0);
-        if (t)
-            CloseHandle(t);
 #endif
     }
     return 1;
@@ -607,6 +357,7 @@ typedef struct _CW7_PPAL {
 
 /* Debug traces are opt-in: CW7_DEBUG=1 in the environment enables them.
    Default-off keeps customer machines free of C:/w7logs writes. */
+#ifdef CW7_DEBUG_LOGGING
 static int cw7_debug_enabled(void){
     static int v=-1;
     if(v<0){
@@ -616,6 +367,9 @@ static int cw7_debug_enabled(void){
     }
     return v;
 }
+#else
+static int cw7_debug_enabled(void){return 0;}
+#endif
 
 static void cplog(const char* tag,LPCWSTR app,LPWSTR cmd,DWORD flags,BOOL ok,DWORD err);
 static void cpnum(const char* tag,ULONG_PTR v1,ULONG_PTR v2){
@@ -789,22 +543,196 @@ BOOL WINAPI cw7_IsWindowArranged(HWND hwnd) { (void)hwnd; return FALSE; }
 #ifdef CW7_USER32
 #include <commctrl.h>
 
-/* Chrome computes its own caption and inset before DefWindowProc. Adjust the
-   final client rectangle, preserving the caption and maximized work area. */
+/* Win7 Aero frameless resize support (P1-1).
+   Chrome strips its non-client area and draws its own caption; on Win7 the
+   stripped glass insets leave only the top edge resizable. Two subclass
+   layers restore edge/corner resizing without touching DWM margins:
+   - a child-window passthrough subclass returns HTTRANSPARENT when the
+     cursor is inside the outer-edge hot zone, so the hit test reaches the
+     top-level window instead of being swallowed by the web contents view;
+   - a main-window subclass performs the edge hit test, cursor selection and
+     the modal SC_SIZE resize loop itself.
+   Do NOT extend {0,0,0,0} glass margins or swallow WM_NCPAINT here: both
+   degrade DWMWA_NCRENDERING on Win7 Aero and flash classic borders. */
+
+#define CW7_EDGE_X 6
+#define CW7_EDGE_TOP 5
+#define CW7_CORNER 14
+
+static BOOL cw7_is_widgetwin(HWND hwnd) {
+    WCHAR name[64];
+    if (!GetClassNameW(hwnd, name, 64))
+        return FALSE;
+    static const WCHAR prefix[] = L"Chrome_WidgetWin_";
+    for (int i = 0; prefix[i]; ++i)
+        if (name[i] != prefix[i])
+            return FALSE;
+    return TRUE;
+}
+
+/* restored-state, resizable, top-level Chrome widget window */
+static BOOL cw7_resizable_chrome_window(HWND hwnd) {
+    if (!cw7_is_widgetwin(hwnd))
+        return FALSE;
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (!(style & WS_THICKFRAME) || (style & WS_CHILD))
+        return FALSE;
+    if (IsZoomed(hwnd) || IsIconic(hwnd))
+        return FALSE;
+    return TRUE;
+}
+
+/* Edge hit test in window space. Returns HTLEFT..HTBOTTOMRIGHT or 0. */
+static int cw7_edge_hit(HWND toplevel, POINT screen) {
+    RECT rc;
+    if (!GetWindowRect(toplevel, &rc))
+        return 0;
+    int x = screen.x - rc.left;
+    int y = screen.y - rc.top;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (x < 0 || y < 0 || x >= w || y >= h)
+        return 0;
+    BOOL inleft = x < CW7_EDGE_X;
+    BOOL inright = x >= w - CW7_EDGE_X;
+    BOOL intop = y < CW7_EDGE_TOP;
+    BOOL inbottom = y >= h - CW7_EDGE_X;
+    if (!inleft && !inright && !intop && !inbottom)
+        return 0;
+    BOOL cx_l = x < CW7_CORNER;
+    BOOL cx_r = x >= w - CW7_CORNER;
+    BOOL cy_t = y < CW7_CORNER;
+    BOOL cy_b = y >= h - CW7_CORNER;
+    if (cx_l && cy_t)
+        return HTTOPLEFT;
+    if (cx_r && cy_t)
+        return HTTOPRIGHT;
+    if (cx_l && cy_b)
+        return HTBOTTOMLEFT;
+    if (cx_r && cy_b)
+        return HTBOTTOMRIGHT;
+    if (inleft)
+        return HTLEFT;
+    if (inright)
+        return HTRIGHT;
+    if (intop)
+        return HTTOP;
+    if (inbottom)
+        return HTBOTTOM;
+    return 0;
+}
+
+static BOOL cw7_edge_code(int ht) {
+    return ht >= HTLEFT && ht <= HTBOTTOMRIGHT;
+}
+
+static HCURSOR cw7_edge_cursor(int ht) {
+    LPCWSTR idc = (LPCWSTR)IDC_ARROW;
+    switch (ht) {
+    case HTLEFT:
+    case HTRIGHT:
+        idc = (LPCWSTR)IDC_SIZEWE;
+        break;
+    case HTTOP:
+    case HTBOTTOM:
+        idc = (LPCWSTR)IDC_SIZENS;
+        break;
+    case HTTOPLEFT:
+    case HTBOTTOMRIGHT:
+        idc = (LPCWSTR)IDC_SIZENWSE;
+        break;
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+        idc = (LPCWSTR)IDC_SIZENESW;
+        break;
+    }
+    return LoadCursorW(NULL, idc);
+}
+
+/* ---- main window subclass ---- */
 static LRESULT CALLBACK cw7_frame(HWND window, UINT message, WPARAM wp, LPARAM lp,
                                   UINT_PTR id, DWORD_PTR data) {
     if (message == WM_NCDESTROY)
         RemoveWindowSubclass(window, cw7_frame, id);
-    if (message != WM_NCCALCSIZE || IsZoomed(window) || IsIconic(window))
+
+    if (message == WM_NCCALCSIZE && wp && !IsZoomed(window) && !IsIconic(window)) {
+        /* Chrome computes its own caption and inset before DefWindowProc.
+           Adjust the final client rectangle, preserving the caption and
+           maximized work area. */
+        RECT *client = (RECT *)lp;
+        RECT outer = *client;
+        DefSubclassProc(window, message, wp, lp);
+        client->left = outer.left;
+        client->right = outer.right;
+        client->bottom = outer.bottom;
+        return 0;
+    }
+
+    if (!cw7_resizable_chrome_window(window))
         return DefSubclassProc(window, message, wp, lp);
 
-    RECT *client = (RECT *)lp;
-    RECT outer = *client;
-    DefSubclassProc(window, message, wp, lp);
-    client->left = outer.left;
-    client->right = outer.right;
-    client->bottom = outer.bottom;
-    return 0;
+    switch (message) {
+    case WM_NCHITTEST: {
+        POINT pt = {(LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp)};
+        int ht = cw7_edge_hit(window, pt);
+        if (ht)
+            return ht;
+        break;
+    }
+    case WM_SETCURSOR:
+        if (cw7_edge_code((int)LOWORD(lp))) {
+            SetCursor(cw7_edge_cursor((int)LOWORD(lp)));
+            return TRUE;
+        }
+        break;
+    case WM_NCMOUSEMOVE:
+    case WM_NCMOUSEHOVER:
+    case WM_NCLBUTTONUP:
+        if (cw7_edge_code((int)wp))
+            return DefWindowProcW(window, message, wp, lp);
+        break;
+    case WM_NCLBUTTONDOWN:
+        if (cw7_edge_code((int)wp)) {
+            if (GetCapture())
+                ReleaseCapture();
+            SendMessageW(window, WM_SYSCOMMAND,
+                         SC_SIZE | (WPARAM)((int)wp - HTLEFT + 1), lp);
+            return 0;
+        }
+        break;
+    case WM_NCLBUTTONDBLCLK:
+        if (cw7_edge_code((int)wp))
+            return DefWindowProcW(window, message, wp, lp);
+        break;
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+
+/* ---- child window hit-test passthrough subclass ---- */
+static LRESULT CALLBACK cw7_child(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                  UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(window, cw7_child, id);
+    if (message == WM_NCHITTEST) {
+        HWND root = GetAncestor(window, GA_ROOT);
+        if (root && cw7_resizable_chrome_window(root)) {
+            POINT pt = {(LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp)};
+            if (cw7_edge_hit(root, pt))
+                return HTTRANSPARENT;
+        }
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+
+static BOOL cw7_is_renderwidget(HWND hwnd) {
+    WCHAR name[64];
+    if (!GetClassNameW(hwnd, name, 64))
+        return FALSE;
+    static const WCHAR cls[] = L"Chrome_RenderWidgetHostHWND";
+    int i = 0;
+    while (cls[i] && name[i] == cls[i])
+        ++i;
+    return cls[i] == 0 && name[i] == 0;
 }
 
 HWND WINAPI cw7_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style,
@@ -812,14 +740,48 @@ HWND WINAPI cw7_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD styl
                                HMENU menu, HINSTANCE instance, LPVOID param) {
     HWND window = CreateWindowExW(ex, cls, title, style, x, y, width, height,
                                   parent, menu, instance, param);
-    WCHAR name[64];
-    if (window && cw7_on_win7() && !(style & WS_CHILD) && (style & WS_THICKFRAME) &&
-        GetClassNameW(window, name, 64) && !lstrcmpW(name, L"Chrome_WidgetWin_1") &&
+    if (!window || !cw7_on_win7())
+        return window;
+    if (!(style & WS_CHILD) && (style & WS_THICKFRAME) &&
+        cw7_is_widgetwin(window) &&
         SetWindowSubclass(window, cw7_frame, 1, 0)) {
         SetWindowPos(window, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    } else if ((style & WS_CHILD) && !(style & WS_DISABLED)) {
+        HWND root = GetAncestor(window, GA_ROOT);
+        if ((cw7_is_renderwidget(window) ||
+             (root && cw7_is_widgetwin(root))))
+            SetWindowSubclass(window, cw7_child, 1, 0);
     }
     return window;
+}
+
+/* Blink rewrites the cursor asynchronously over IPC, which would otherwise
+   knock the resize cursor back to the arrow mid-hover. Replace it only when
+   the pointer is inside the hot zone of one of this process's own restored
+   resizable widget windows, and never while a capture (drag, selection,
+   menu) is active. */
+HCURSOR WINAPI cw7_SetCursor(HCURSOR hCursor) {
+    if (hCursor && cw7_on_win7() && !GetCapture()) {
+        POINT pt;
+        if (GetCursorPos(&pt)) {
+            HWND hit = WindowFromPoint(pt);
+            if (hit) {
+                HWND root = GetAncestor(hit, GA_ROOT);
+                DWORD pid = 0;
+                if (root) {
+                    GetWindowThreadProcessId(root, &pid);
+                    if (pid == GetCurrentProcessId() &&
+                        cw7_resizable_chrome_window(root)) {
+                        int ht = cw7_edge_hit(root, pt);
+                        if (cw7_edge_code(ht))
+                            hCursor = cw7_edge_cursor(ht);
+                    }
+                }
+            }
+        }
+    }
+    return SetCursor(hCursor);
 }
 #endif
 BOOL WINAPI cw7_RegisterPointerDeviceNotifications(HWND hwnd, BOOL range) { (void)hwnd; (void)range; return FALSE; }
@@ -969,58 +931,20 @@ static int cw7_on_win7(void){
    longer needed: Chrome produces its native frozen "Windows NT 10.0" UA.
    OnDeviceAiDefaultEnabled is intentionally absent: it triggers a multi-GB
    on-device model download with no DirectML/D3D12 backing on Win7. */
-/* --ignore-gpu-blocklist is essential on Win7: Chromium 159's GPU blocklist
-   excludes pre-Win10 entirely, so without it the GPU process never even tries
-   hardware acceleration - on physical machines with fully working native
-   drivers just the same. It is a no-op where nothing is blocklisted. */
+/* Injection baseline (final stable spec): main browser process only, and
+   only when Chrome was not launched with its own feature switches. Child
+   processes (--type=...) keep their command line byte-identical.
+   NetworkServiceInProcess2 keeps the network service in-process (Win7 cannot
+   use the sandboxed network service path reliably), and WebGPUService /
+   SkiaGraphite are force-disabled: Win7 lacks D3D12, ID3D11Device3+ and the
+   Windows App Runtime, so Dawn/ONNX initialization would either wedge the
+   GPU process into the 3-strike crash fuse or silently degrade WebGL onto
+   SwiftShader. The OS version is already presented as Win10 by version.dll,
+   so no GPU blocklist override is needed. */
 static const WCHAR features[] =
-    L" --enable-features=NetworkServiceInProcess2 --ignore-gpu-blocklist";
-/* In gpu-mesh environments, route ANGLE through its Vulkan backend: the mesh
-   ICD presents a remote hardware Vulkan device, and QEMU guests have no
-   D3D11 for ANGLE's default backend. Physical Win7 GPU drivers keep their
-   native ANGLE/D3D path instead of being forced onto Vulkan. */
-static const WCHAR gpu_gl_defaults[] =
-    L" --use-gl=angle --use-angle=vulkan"
-    L" --enable-unsafe-swiftshader";
-/* Mesh environments use Dawn's OpenGLES backend: it renders through ANGLE,
-   which the gl defaults already route onto the mesh Vulkan device, so WebGPU
-   content ends up hardware-accelerated without needing Dawn's Vulkan backend.
-   The swiftshader adapter value is not usable here: it forces the fallback
-   (CPU-type) adapter, and the fallback-adapter canvas copy path does not
-   composite in practice (verified with both mesh and real SwiftShader). */
-static const WCHAR gpu_webgpu_swiftshader_defaults[] =
-    L" --use-webgpu-adapter=opengles --enable-unsafe-webgpu";
-static const WCHAR gpu_webgpu_plain_defaults[] =
-    L" --enable-unsafe-webgpu";
-
-/* On Windows, content WebGPU only searches the D3D12 backend by default, which
-   cannot exist on Win7. Physical machines use the same OpenGLES adapter as
-   mesh: Dawn's GL backend renders through ANGLE, and ANGLE's own backend
-   selection is untouched here, so on native drivers it stays on hardware
-   D3D11 while mesh guests ride the injected Vulkan path. This keeps WebGPU
-   and WebNN on one validated configuration instead of two divergent ones;
-   the previous d3d11 adapter value depended on Dawn's less-tested D3D11
-   backend driving the Win7-era native driver directly. */
-#define webgpu_d3d11_defaults gpu_webgpu_swiftshader_defaults
-
-static BOOL cw7_gpu_mesh_swiftshader(void) {
-    WCHAR value[16];
-    DWORD n = GetEnvironmentVariableW(L"VKREMOTE_SPOOF_SWIFTSHADER", value, 16);
-    if (n && n < 16 && value[0] != L'0')
-        return TRUE;
-    /* Test-only override: emulate a physical machine (no gpu-mesh injection)
-       while leaving the mesh driver itself operational underneath, which is
-       how the D3D11/DXVK stack is validated in the emulator. */
-    n = GetEnvironmentVariableW(L"CW7_SIMULATE_REALMACHINE", value, 16);
-    if (n && n < 16 && value[0] != L'0')
-        return FALSE;
-    /* The gpu-mesh driver package records its server endpoint system-wide.
-       Processes launched from an existing shell do not reliably inherit a
-       machine environment variable, so use the driver configuration itself as
-       the signal that the SwiftShader-named remote Vulkan driver is present. */
-    return GetFileAttributesW(L"C:\\ProgramData\\vkremote\\server.txt") !=
-           INVALID_FILE_ATTRIBUTES;
-}
+    L" --enable-features=NetworkServiceInProcess2";
+static const WCHAR disable_features[] =
+    L" --disable-features=WebGPUService,SkiaGraphite";
 
 /* Recognize whole switches before the URL/file association separator.
    Avoid loading shell32 while chrome_elf is initializing. */
@@ -1066,21 +990,13 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // Keep Chrome's default user-data directory. App-Bound Encryption is
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
-    /* Suppress each switch group independently: chrome propagates only some
-       switches to child processes, so e.g. the gpu process carries use-angle
-       but still needs the WebGPU adapter flags injected locally. Child
-       processes get ONLY the WebGPU group: everything else either reaches
-       them through chrome's own switch propagation or is browser-only. */
-    BOOL mesh = cw7_gpu_mesh_swiftshader();
+    /* Child processes and elevation service helpers are never rewritten:
+       Chrome propagates what it needs itself. */
+    if (child)
+        return TRUE;
     const WCHAR *defaults[] = {
-        child || has_switch(cmd, L"enable-features") ? L"" : features,
-        child || has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle")
-            ? L""
-            : (mesh ? gpu_gl_defaults : L""),
-        has_switch(cmd, L"use-webgpu-adapter")
-            ? L""
-            : (mesh ? gpu_webgpu_swiftshader_defaults
-                    : webgpu_d3d11_defaults),
+        has_switch(cmd, L"enable-features") ? L"" : features,
+        has_switch(cmd, L"disable-features") ? L"" : disable_features,
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
