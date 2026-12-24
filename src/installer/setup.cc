@@ -226,7 +226,7 @@ void StopElevationService() {
 void RaiseServicePipeTimeout() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      L"SYSTEM\CurrentControlSet\Control", 0,
+                      L"SYSTEM\\CurrentControlSet\\Control", 0,
                       KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS)
         return;
     DWORD value = 0, size = sizeof(value), type = 0;
