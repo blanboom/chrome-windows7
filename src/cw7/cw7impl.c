@@ -953,7 +953,12 @@ static const WCHAR disable_features[] =
    ANGLE/D3D11 path untouched. */
 static const WCHAR gpu_gl_defaults[] =
     L" --use-gl=angle --use-angle=vulkan"
-    L" --enable-unsafe-swiftshader";
+    L" --enable-unsafe-swiftshader"
+    /* The virtual display adapter itself is blocklisted (VMware detection),
+       which would deny every hardware path even though the mesh Vulkan
+       device underneath is a real datacenter GPU. Mesh environments only:
+       physical machines never carry this override. */
+    L" --ignore-gpu-blocklist";
 
 static BOOL cw7_gpu_mesh_present(void) {
     WCHAR value[16];
