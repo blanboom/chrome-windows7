@@ -61,9 +61,12 @@ def exports_of(path, depth=0):
         if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
             base = pe.DIRECTORY_ENTRY_EXPORT.struct.Base
             for i, sym in enumerate(pe.DIRECTORY_ENTRY_EXPORT.symbols):
-                key = sym.name.lower() if sym.name else ("ord", base + i)
                 fwd = sym.forwarder.decode().lower() if sym.forwarder else None
+                key = sym.name.lower() if sym.name else ("ord", base + i)
                 result[key] = fwd
+                # ordinal-imported functions still carry names; index both
+                if sym.name:
+                    result[("ord", base + i)] = fwd
         pe.close()
     except Exception:
         pass
@@ -133,16 +136,18 @@ def main(appdir):
                     return resolve(importer, target.encode() + b".dll",
                                    tfunc.encode(), seen + ((mod, func),))
                 return False
-        table = win7.get(modname, {})
+        # verorig.dll is the install-time renamed copy of the stock system
+        # version.dll; resolve it through the version.dll export table.
+        table = win7.get("version.dll" if modname == "verorig.dll" else modname, {})
         if isinstance(func, tuple):
-            return func[1] in table.values()
+            return "#" + str(func[1]) in table or func[1] in table.values()
         return func.decode() in table
 
     for f in pes:
         pe = pefile.PE(str(f), fast_load=True)
         pe.parse_data_directories(directories=[
             pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
-            pe.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+            pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
         for mod, funcs in collect_modules(pe).items():
             if mod.startswith(b"api-ms-win-"):
                 continue  # reported under G2

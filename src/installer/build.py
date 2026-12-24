@@ -94,7 +94,10 @@ def fetch_sources(work):
 
 def stage(work, offline):
     with offline.open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != OFFLINE_SHA256:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            h.update(chunk)
+        if h.hexdigest() != OFFLINE_SHA256:
             raise ValueError(f"Expected Google's standalone Chrome {VERSION} x64 installer")
 
     app = work / "Chrome-bin"
@@ -240,6 +243,13 @@ def stage(work, offline):
                         *inputs,
                         "-lkernel32", "-lbcrypt", "-lws2_32", "-Wl,-e,DllMainCRTStartup",
                         "-o", name], cwd=work, check=True)
+    # w7w32 must keep ws2_32's canonical export ordinals (chrome.dll imports
+    # 23 of them BY ORDINAL). lld drops @ordinal on forwarder exports; GNU ld
+    # honors them, so this one is built with mingw gcc from the annotated def.
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-nostdlib",
+                    str(cw7 / "cw7impl.c"), str(proxies / "w7w32.dll.def"),
+                    "-lkernel32", "-lbcrypt", "-lws2_32",
+                    "-o", "w7w32.dll"], cwd=work, check=True)
     # DirectWrite COM wrapper (C++) built with mingw g++, not zig.
     subprocess.run(["x86_64-w64-mingw32-gcc" if not ON_WINDOWS else "x86_64-w64-mingw32-gcc", "-shared", "-O2", "-s", "-std=c99",
                     str(cw7 / "w7dw.c"), str(cw7 / "w7dw.def"), "-ldwrite",
@@ -252,10 +262,11 @@ def stage(work, offline):
         # api-ms-* contract-named copies (the gpu-mesh ICD was their only
         # user, and its copies ship with the driver itself).
         for file in proxies.glob("w7*.dll"):
-            if file.name not in rebuild:
+            if file.name not in rebuild and file.name != "w7w32.dll":
                 shutil.copyfile(file, dest / file.name)
         for name in rebuild:
             shutil.copyfile(work / name, dest / name)
+        shutil.copyfile(work / "w7w32.dll", dest / "w7w32.dll")
         # chrome_elf resolves ProcessPrng at runtime by module name
         # ("bcryptprimitives.dll") and int3-dies when it is missing; Win7's
         # real system bcryptprimitives.dll does not export ProcessPrng.

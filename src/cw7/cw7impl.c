@@ -990,10 +990,28 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     // Keep Chrome's default user-data directory. App-Bound Encryption is
     // deliberately disabled by Chromium when a custom profile directory is
     // injected, so this compatibility layer must not add one.
-    /* Child processes and elevation service helpers are never rewritten:
-       Chrome propagates what it needs itself. */
-    if (child)
+    /* Child processes and non-browser helpers (elevation_service.exe,
+       notification_helper.exe, crashpad handler...) are never rewritten:
+       Chrome propagates what it needs itself. Only chrome.exe gets the
+       compatibility switches. */
+    WCHAR self[MAX_PATH];
+    if (child || !GetModuleFileNameW(NULL, self, MAX_PATH))
         return TRUE;
+    {
+        WCHAR *base = self + lstrlenW(self);
+        while (base > self && base[-1] != L'\\')
+            --base;
+        static const WCHAR want[] = L"chrome.exe";
+        int i = 0;
+        while (want[i] && base[i]) {
+            WCHAR a = base[i], b = want[i];
+            if (a >= L'A' && a <= L'Z') a += 32;
+            if (a != b) break;
+            ++i;
+        }
+        if (want[i] || base[i])
+            return TRUE;
+    }
     const WCHAR *defaults[] = {
         has_switch(cmd, L"enable-features") ? L"" : features,
         has_switch(cmd, L"disable-features") ? L"" : disable_features,
