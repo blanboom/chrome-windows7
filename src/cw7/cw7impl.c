@@ -946,6 +946,24 @@ static const WCHAR features[] =
 static const WCHAR disable_features[] =
     L" --disable-features=WebGPUService,SkiaGraphite";
 
+/* gpu-mesh guests (QEMU validation) have no D3D11 at all, so ANGLE's default
+   backend cannot run there. The mesh ICD exposes a remote hardware Vulkan
+   device; route ANGLE through it. This group applies ONLY where the mesh
+   driver configuration is present - physical machines keep their native
+   ANGLE/D3D11 path untouched. */
+static const WCHAR gpu_gl_defaults[] =
+    L" --use-gl=angle --use-angle=vulkan"
+    L" --enable-unsafe-swiftshader";
+
+static BOOL cw7_gpu_mesh_present(void) {
+    WCHAR value[16];
+    DWORD n = GetEnvironmentVariableW(L"CW7_SIMULATE_REALMACHINE", value, 16);
+    if (n && n < 16 && value[0] != L'0')
+        return FALSE;
+    return GetFileAttributesW(L"C:\\ProgramData\\vkremote\\server.txt") !=
+           INVALID_FILE_ATTRIBUTES;
+}
+
 /* Recognize whole switches before the URL/file association separator.
    Avoid loading shell32 while chrome_elf is initializing. */
 static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
@@ -1015,6 +1033,9 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     const WCHAR *defaults[] = {
         has_switch(cmd, L"enable-features") ? L"" : features,
         has_switch(cmd, L"disable-features") ? L"" : disable_features,
+        has_switch(cmd, L"use-gl") || has_switch(cmd, L"use-angle")
+            ? L""
+            : (cw7_gpu_mesh_present() ? gpu_gl_defaults : L""),
     };
     DWORD total = lstrlenW(cmd) + 1;
     for (unsigned k = 0; k < ARRAYSIZE(defaults); ++k)
