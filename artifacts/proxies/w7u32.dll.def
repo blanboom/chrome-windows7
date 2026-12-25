@@ -189,7 +189,7 @@ EXPORTS
     SendMessageW=user32.SendMessageW
     SetCapture=user32.SetCapture
     SetClipboardData=user32.SetClipboardData
-    SetCursor=user32.SetCursor
+    SetCursor=cw7_SetCursor
     SetCursorPos=user32.SetCursorPos
     SetFocus=user32.SetFocus
     SetForegroundWindow=user32.SetForegroundWindow
