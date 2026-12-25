@@ -417,6 +417,14 @@ void Extract(const wstring& source, const wstring& stage, IProgressDialog* dialo
     for (auto dest : {stage, stage + L"\\" + kVersion})
         Check(CopyFileW((wstring(system) + L"\\version.dll").c_str(),
                         (dest + L"\\verorig.dll").c_str(), TRUE));
+    // bprorig.dll is the machine's own bcryptprimitives.dll under a
+    // non-shadowed name: the app-dir bcryptprimitives.dll shim forwards its
+    // six CNG interface getters there while implementing ProcessPrng itself.
+    // Microsoft's binary is never shipped in the package; it is lifted from
+    // the target machine's System32 at install time.
+    for (auto dest : {stage, stage + L"\\" + kVersion})
+        Check(CopyFileW((wstring(system) + L"\\bcryptprimitives.dll").c_str(),
+                        (dest + L"\\bprorig.dll").c_str(), TRUE));
     // No shim is ever mirrored into System32: w7k32 (the proxy kernel32
     // present in every chrome process) preloads every shim from the install
     // tree before sandbox lockdown, so delay-load resolution after lockdown

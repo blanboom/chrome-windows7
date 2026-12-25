@@ -274,10 +274,9 @@ def stage(work, offline):
         # CNG interface getters to the real system library, so nothing is
         # shadowed, while ProcessPrng keeps chrome_elf alive.
         shutil.copyfile(work / "w7bp.dll", dest / "bcryptprimitives.dll")
-        # Forward target for the six CNG interface getters: the genuine Win7
-        # system library under a non-shadowed name, so the app-dir shim cannot
-        # self-recurse.
-        shutil.copyfile(proxies / "bprorig.dll", dest / "bprorig.dll")
+        # bprorig.dll (the forward target for the six CNG interface getters)
+        # is NOT shipped: it is Microsoft's own system library, lifted from
+        # the target machine's System32 by setup.exe at install time.
         for name in ("dcomp.dll", "d3d12.dll"):
             shutil.copy(ROOT / "src/win7-missing-dlls" / name, dest)
         shutil.copy(work / "version.dll", dest)
