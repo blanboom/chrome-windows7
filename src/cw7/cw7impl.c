@@ -1079,6 +1079,8 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
     }
 #endif
     browser_args = cmd;
+    if (GetEnvironmentVariableW(L"W7NOINJ", NULL, 0))
+        return TRUE; /* preload above still ran: it is load-bearing, not injection */
     BOOL child = has_switch(cmd, L"type");
 
     // Keep Chrome's default user-data directory. App-Bound Encryption is
@@ -1126,7 +1128,7 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
 /* Win7 caches GetCommandLineW at process creation. Supply the compatibility
    switches only to browser callers of the application-local kernel proxy. */
 LPWSTR WINAPI cw7_GetCommandLineW(void){
-    if(!cw7_on_win7() || GetEnvironmentVariableW(L"W7NOINJ",NULL,0))
+    if(!cw7_on_win7())
         return GetCommandLineW();
 #ifdef CW7_PRELOAD_SHIMS
     if(cw7_preload_active)
