@@ -105,39 +105,50 @@ static void cw7_preload_shims(void) {
         lstrcatW(path, fixed[i]);
         LoadLibraryW(path); /* absence or failure is fine: nothing needed it */
     }
-    /* Two scans: chrome's own w7* shims, and the apiset-named copies that
-       third-party binaries loaded at runtime (gpu-mesh vulkan ICD, dawn
-       internals) import by their original contract names. */
-    static const wchar_t *patterns[] = { L"\\w7*.dll", L"\\api-ms-win-*.dll" };
-    for (int pi = 0; pi < 2; ++pi) {
-        wchar_t pat[MAX_PATH];
-        lstrcpyW(pat, dir);
-        lstrcatW(pat, patterns[pi]);
-        WIN32_FIND_DATAW fd;
-        HANDLE scan = FindFirstFileW(pat, &fd);
-        if (scan == INVALID_HANDLE_VALUE)
+    /* Single scan of chrome's own w7* shims. No second apiset-named round:
+       nothing shipped in the install tree imports those contract names. */
+    static const wchar_t selfname[] = L"w7k32.dll";
+    wchar_t pat[MAX_PATH];
+    lstrcpyW(pat, dir);
+    lstrcatW(pat, L"\\w7*.dll");
+    WIN32_FIND_DATAW fd;
+    HANDLE scan = FindFirstFileW(pat, &fd);
+    if (scan == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             continue;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        /* skip w7k32.dll itself: already loaded, a reload only wastes a
+           refcount lookup under what used to be loader-lock time. */
+        {
+            const wchar_t *a = fd.cFileName, *b = selfname;
+            int same = 1;
+            for (int i = 0; b[i]; ++i) {
+                wchar_t x = a[i], y = b[i];
+                if (x >= L'A' && x <= L'Z') x += 32;
+                if (!x || x != y) { same = 0; break; }
+            }
+            if (same && !a[lstrlenW(selfname)])
                 continue;
-            wchar_t path[MAX_PATH];
-            lstrcpyW(path, dir);
-            lstrcatW(path, L"\\");
-            lstrcatW(path, fd.cFileName);
-            LoadLibraryW(path);
-        } while (FindNextFileW(scan, &fd));
-        FindClose(scan);
-    }
+        }
+        wchar_t path[MAX_PATH];
+        lstrcpyW(path, dir);
+        lstrcatW(path, L"\\");
+        lstrcatW(path, fd.cFileName);
+        LoadLibraryW(path);
+    } while (FindNextFileW(scan, &fd));
+    FindClose(scan);
 }
 #endif
 
 BOOL WINAPI DllMainCRTStartup(void *h, unsigned long reason, void *r) {
     (void)h; (void)r;
-    if (reason == DLL_PROCESS_ATTACH) {
-#ifdef CW7_PRELOAD_SHIMS
-        cw7_preload_shims();
-#endif
-    }
+    /* Loader lock zero-cost rule: no library loads, no directory scans, no
+       thread creation in DllMain. Preloading happens in the GetCommandLineW
+       one-time init once the loader lock is released; a serial load burst
+       here previously pushed elevation_service.exe past the SCM 30s start
+       timeout (Error 1053 -> lost App-Bound key downgrade -> wiped logins
+       and extensions). */
     return 1;
 }
 
@@ -1004,10 +1015,72 @@ static BOOL has_switch(const WCHAR *args, const WCHAR *name) {
 
 static WCHAR *browser_args;
 
+#ifdef CW7_PRELOAD_SHIMS
+/* TRUE while the calling thread owns the PEB loader lock (i.e. we are inside
+   some module's DllMain / static-init). chrome_elf.dll statically imports
+   w7k32!GetCommandLineW and calls it once from its own DllMain; preloading
+   there would re-enter the loader under the lock, so that call must be
+   skipped and retried after LdrInitializeThunk drops the lock. x64 PEB:
+   LoaderLock at +0x110, RTL_CRITICAL_SECTION.OwningThread at +0x10. */
+static volatile int cw7_preload_active;
+
+static int cw7_loader_lock_held(void) {
+    ULONG_PTR peb;
+    __asm__ volatile("movq %%gs:0x60,%0" : "=r"(peb));
+    if (!peb)
+        return 0;
+    ULONG_PTR lock = *(ULONG_PTR *)(peb + 0x110);
+    if (!lock)
+        return 0;
+    ULONG_PTR owner = *(ULONG_PTR *)(lock + 0x10);
+    return owner == (ULONG_PTR)GetCurrentThreadId();
+}
+#endif
+
+/* Strict process-image whitelist: TRUE only when the main executable basename
+   case-insensitively equals chrome.exe (elevation_service.exe, chrome_proxy.exe,
+   notification_helper.exe, *chrome.exe lookalikes all excluded). */
+static int cw7_self_is_chrome_exe(void) {
+    WCHAR self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return 0;
+    WCHAR *base = self + n;
+    while (base > self && base[-1] != L'\\' && base[-1] != L'/')
+        --base;
+    static const WCHAR want[] = L"chrome.exe";
+    int i = 0;
+    while (want[i] && base[i]) {
+        WCHAR a = base[i];
+        if (a >= L'A' && a <= L'Z') a += 32;
+        if (a != want[i]) break;
+        ++i;
+    }
+    return !want[i] && !base[i];
+}
+
 static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *result) {
     WCHAR *cmd = GetCommandLineW();
     (void)result;
+#ifdef CW7_PRELOAD_SHIMS
+    /* Inside some DllMain (loader lock owned by this thread) preloading would
+       re-enter the loader: skip WITHOUT completing the once, so the next
+       GetCommandLineW - issued by the UCRT command-line init after
+       LdrInitializeThunk releases the lock - performs it instead. */
+    if (cw7_loader_lock_held())
+        return FALSE;
+    /* Preload before the --type= judgment: every chrome.exe image in the
+       process tree (browser, gpu, renderer, utility) needs the shims mapped
+       before chrome.dll loads and the sandbox drops token privileges. */
+    if (cw7_self_is_chrome_exe()) {
+        cw7_preload_active = 1;
+        cw7_preload_shims();
+        cw7_preload_active = 0;
+    }
+#endif
     browser_args = cmd;
+    if (GetEnvironmentVariableW(L"W7NOINJ", NULL, 0))
+        return TRUE; /* preload above still ran: it is load-bearing, not injection */
     BOOL child = has_switch(cmd, L"type");
 
     // Keep Chrome's default user-data directory. App-Bound Encryption is
@@ -1017,24 +1090,10 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
        notification_helper.exe, crashpad handler...) are never rewritten:
        Chrome propagates what it needs itself. Only chrome.exe gets the
        compatibility switches. */
-    WCHAR self[MAX_PATH];
-    if (child || !GetModuleFileNameW(NULL, self, MAX_PATH))
+    if (child)
         return TRUE;
-    {
-        WCHAR *base = self + lstrlenW(self);
-        while (base > self && base[-1] != L'\\')
-            --base;
-        static const WCHAR want[] = L"chrome.exe";
-        int i = 0;
-        while (want[i] && base[i]) {
-            WCHAR a = base[i], b = want[i];
-            if (a >= L'A' && a <= L'Z') a += 32;
-            if (a != b) break;
-            ++i;
-        }
-        if (want[i] || base[i])
-            return TRUE;
-    }
+    if (!cw7_self_is_chrome_exe())
+        return TRUE;
     const WCHAR *defaults[] = {
         has_switch(cmd, L"enable-features") ? L"" : features,
         has_switch(cmd, L"disable-features") ? L"" : disable_features,
@@ -1069,8 +1128,12 @@ static BOOL CALLBACK init_browser_args(PINIT_ONCE once, PVOID parameter, PVOID *
 /* Win7 caches GetCommandLineW at process creation. Supply the compatibility
    switches only to browser callers of the application-local kernel proxy. */
 LPWSTR WINAPI cw7_GetCommandLineW(void){
-    if(!cw7_on_win7() || GetEnvironmentVariableW(L"W7NOINJ",NULL,0))
+    if(!cw7_on_win7())
         return GetCommandLineW();
+#ifdef CW7_PRELOAD_SHIMS
+    if(cw7_preload_active)
+        return GetCommandLineW();
+#endif
     static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
     if(!InitOnceExecuteOnce(&once,init_browser_args,NULL,NULL))
         return GetCommandLineW();
