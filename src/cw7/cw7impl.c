@@ -105,8 +105,8 @@ static void cw7_preload_shims(void) {
         lstrcatW(path, fixed[i]);
         LoadLibraryW(path); /* absence or failure is fine: nothing needed it */
     }
-    /* Single scan of chrome's own w7* shims. No apiset-named round: nothing
-       shipped in the install tree imports api-ms-win-* contract names. */
+    /* Single scan of chrome's own w7* shims. No second apiset-named round:
+       nothing shipped in the install tree imports those contract names. */
     static const wchar_t selfname[] = L"w7k32.dll";
     wchar_t pat[MAX_PATH];
     lstrcpyW(pat, dir);
