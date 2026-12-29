@@ -183,6 +183,29 @@ def main(appdir):
                 failures.append(f"G6 {f.name}: imports CreateThread")
         pe.close()
 
+    # ---- gate 8 (source, spec 4.2.1): w7k32 DllMain loader-lock discipline
+    impl = (ROOT / "src/cw7/cw7impl.c").read_text()
+    dm = impl.split("BOOL WINAPI DllMainCRTStartup", 1)[1].split("/* ---------------- kernel32", 1)[0]
+    for bad in ("LoadLibraryW", "FindFirstFileW", "CreateThread", "cw7_preload_shims()"):
+        if bad in dm:
+            failures.append(f"G8 w7k32 DllMain references {bad}")
+    if "cw7_loader_lock_held" not in impl:
+        failures.append("G8 init path missing loader-lock hold detection")
+    if "cw7_self_is_chrome_exe" not in impl:
+        failures.append("G8 preload missing chrome.exe image whitelist")
+    pre = impl.split("static void cw7_preload_shims(void)", 1)[1].split("#endif", 1)[0]
+    if "api-ms-win-*" in pre:
+        failures.append("G8 preload still scans api-ms-win-*.dll")
+
+    # ---- gate 9 (source, spec 4.2.2): version.dll VEH discipline
+    wf = (ROOT / "src/win7-fix/win7fix.c").read_text()
+    vehreg = wf.split("AddVectoredExceptionHandler", 1)
+    if "if(wf_debug_enabled())" not in wf:
+        failures.append("G9 version.dll VEH registration not gated behind CW7_DEBUG")
+    ls = wf.split("static void log_stack", 1)[1].split("/* targeted diagnostic", 1)[0]
+    if "VirtualQuery((void*)at" not in ls or "stkbase" not in ls:
+        failures.append("G9 log_stack missing VirtualQuery/StackBase bounds validation")
+
     if failures:
         print("\n".join(failures))
         print(f"GATES FAILED: {len(failures)} violation(s)")

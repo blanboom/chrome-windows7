@@ -1007,8 +1007,23 @@ __declspec(dllimport) ULONG_PTR __stdcall GetCurrentThreadId(void);
 static void log_stack(ULONG_PTR ctxrsp){
     const char*h="0123456789abcdef";
     int logged=0;
-    for(int i=0;i<0x800&&logged<10;i+=8){
-        ULONG_PTR v=*(ULONG_PTR*)(ctxrsp+i);
+    /* hard bounds: never scan past this thread's TEB stack base, and never
+       read uncommitted/guard memory - a thread with <2KB of stack left used
+       to take down the whole process with a secondary AV here. */
+    ULONG_PTR stkbase=0,stklimit=0;
+    __asm__ volatile("movq %%gs:0x08,%0":"=r"(stkbase));
+    __asm__ volatile("movq %%gs:0x10,%0":"=r"(stklimit));
+    ULONG_PTR hardend=ctxrsp+0x800;
+    if(stkbase&&hardend>stkbase)hardend=stkbase;
+    for(ULONG_PTR at=ctxrsp;at+8<=hardend&&logged<10;at+=8){
+        /* validate the 8-byte read itself against the memory manager first */
+        CW7_MBI sq;
+        if(!VirtualQuery((void*)at,&sq,sizeof(sq)))break;
+        if(sq.State!=0x1000)break; /* MEM_COMMIT only */
+        if(sq.Protect&0x100)break; /* PAGE_GUARD */
+        if(sq.Protect==1||sq.Protect==0)break; /* NOACCESS-ish */
+        if(at+8>(ULONG_PTR)sq.BaseAddress+sq.RegionSize)break;
+        ULONG_PTR v=*(ULONG_PTR*)at;
         if(v<0x10000||v>(ULONG_PTR)0x800000000000ULL)continue;
         CW7_MBI mbi;
         if(!VirtualQuery((void*)v,&mbi,sizeof(mbi)))continue;
@@ -1019,7 +1034,8 @@ static void log_stack(ULONG_PTR ctxrsp){
         int last=-1;for(DWORD j=0;j<got;j++)if(mb[j]=='\\')last=(int)j;
         char nb[280];int nn=0;
         nb[nn++]='r';nb[nn++]='t';
-        for(int j=0;j<4;j++)nb[nn++]=h[(i>>(12-4*j))&15];
+        ULONG_PTR span=at-ctxrsp;
+        for(int j=0;j<4;j++)nb[nn++]=h[(span>>(12-4*j))&15];
         nb[nn++]=' ';
         for(int j=last+1;mb[j]&&nn<200;j++)nb[nn++]=mb[j];
         nb[nn++]='+';
@@ -1089,7 +1105,12 @@ static void diag_global_callee(ULONG_PTR fa){
 /* vectored exception handler: log delay-load failure details (dll+function) */
 static LONG __stdcall veh_delaylog(EXCPTRS* ep){
     DWORD code=ep->rec->code;
+    /* filter every common non-fatal first-chance exception: debug print,
+       MSVC thread naming, C++ exceptions, guard-page probes */
     if(code==0x40010006UL)return 0; /* DBG_PRINTEXCEPTION_C noise */
+    if(code==0x406d1388UL)return 0; /* MS_VC thread naming */
+    if(code==0xe06d7363UL)return 0; /* MSVC C++ exception */
+    if(code==0x80000001UL)return 0; /* STATUS_GUARD_PAGE_VIOLATION */
     ULONG_PTR fa0=(ULONG_PTR)ep->rec->addr;
     {char cb[64];int n=0;const char*h="0123456789abcdef";cb[n++]='e';cb[n++]='x';cb[n++]='c';
      for(int i=28;i>=0;i-=4)cb[n++]=h[(code>>i)&15];
@@ -1361,8 +1382,11 @@ static int image_is_chrome(void){
     DWORD n=GetModuleFileNameW(NULL,(PWSTR)path,520);
     const char*want="chrome.exe";
     int wl=10;
-    if(!n||n<(DWORD)wl)return 0;
+    if(!n||n<(DWORD)wl+1)return 0;
     int base=(int)n-wl;
+    /* full basename match: the character before "chrome.exe" must be a path
+       separator, so tools like *chrome.exe (mychrome.exe & co) never match */
+    if(path[base-1]!='\\'&&path[base-1]!='/')return 0;
     for(int i=0;i<wl;i++){
         unsigned short c=path[base+i];
         if(c>='A'&&c<='Z')c=(unsigned short)(c+32);
@@ -1564,14 +1588,26 @@ BOOL __stdcall DllMain(HMODULE h,DWORD reason,void* res){
 #ifndef TESTBASE
             apply_eat_fixes();
 #endif
-            AddVectoredExceptionHandler(1,(void*)veh_delaylog);
+            /* production never registers the first-chance VEH: it is pure
+               debug logging (always returns CONTINUE_SEARCH), and its stack
+               scan can itself fault. CW7_DEBUG=1 opts in. */
+            if(wf_debug_enabled())
+                AddVectoredExceptionHandler(1,(void*)veh_delaylog);
             {HMODULE nt2=GetModuleHandleW(L"ntdll.dll");
              if(nt2){
                 GPA_t gp=g_orig_gpa;
                 if(gp)pRtlCaptureStackBackTrace=(RCSBT_t)gp(nt2,"RtlCaptureStackBackTrace");
              }}
-            HANDLE t=CreateThread(NULL,0,(void*(__stdcall*)(void*))worker,NULL,0,NULL);
-            if(t)CloseHandle(t);
+            /* crashpad-handler never loads chrome.dll: skip the 2-minute
+               Sleep(25) polling loop entirely for it */
+            {
+                const char* cl2=GetCommandLineA();
+                int crashpad=cl2&&cstrstr(cl2,"--type=crashpad-handler");
+                if(!crashpad){
+                    HANDLE t=CreateThread(NULL,0,(void*(__stdcall*)(void*))worker,NULL,0,NULL);
+                    if(t)CloseHandle(t);
+                }
+            }
         }
     }
     return TRUE;
